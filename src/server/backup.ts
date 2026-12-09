@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { withImmediateTransaction } from './db.ts';
+import { isServerlessRuntime, withImmediateTransaction } from './db.ts';
 import { writeAuditLog } from './audit.ts';
 
 const BACKUP_TABLES = [
@@ -44,7 +45,17 @@ export function resolveBackupDir(customDir?: string): string {
   if (customDir) return customDir;
   const envDir = process.env.SIPUS_BACKUP_DIR?.trim();
   if (envDir) return path.resolve(process.cwd(), envDir);
-  return path.resolve(process.cwd(), 'data', 'backups');
+  if (isServerlessRuntime()) {
+    return path.join(os.tmpdir(), 'sipus-data', 'backups');
+  }
+  const localDir = path.resolve(process.cwd(), 'data', 'backups');
+  try {
+    if (!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true });
+    fs.accessSync(localDir, fs.constants.W_OK);
+    return localDir;
+  } catch {
+    return path.join(os.tmpdir(), 'sipus-data', 'backups');
+  }
 }
 
 export function createBackupSnapshot(

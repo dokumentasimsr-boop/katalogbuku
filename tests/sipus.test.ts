@@ -7,6 +7,13 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createDatabase } from '../src/server/db.ts';
 import { createSipusApp } from '../src/server/app.ts';
+import {
+  connectAppsScriptBridge,
+  getSheetsIntegrationStatus,
+  installAppsScriptAutoTriggersRemote,
+  parseAppsScriptUrl,
+} from '../src/server/sheetsSync.ts';
+import { restoreApiRequestUrl } from '../api/index.ts';
 import { buildStockOpnamePdfDoc, type PdfStockOpnamePayload } from '../src/client/utils/stockOpnamePdf.ts';
 import {
   BOOK_CARD_COL_WIDTHS_MM,
@@ -2263,7 +2270,7 @@ test('Real-Time Row Deletion Sync, Case-Insensitive Tabs (ANGGOTA/EKSEMPLAR) & E
     }
     if (pushBlocked) {
       return new Response(JSON.stringify({ ok: false, error: 'Push blocked for simultaneous merge test' }), {
-        status: 503,
+        status: 400,
         headers: { 'Content-Type': 'application/json' },
       });
     }
@@ -4182,6 +4189,251 @@ test('Spine Labels (3x5 & 3x4 cm) & AACR2 Catalog Cards (7.5x12.5 cm) Format and
   assert.equal(pdfBookCardsAll.getNumberOfPages(), 2); // 6 copies -> 4 + 2 across 2 portrait pages
   assert.equal(Buffer.from(pdfBookCardsAll.output('arraybuffer')).subarray(0, 5).toString('utf8'), '%PDF-');
 });
+
+test('Auto-sync on change default, GAS hardening, trigger install, and webhook ping', async () => {
+  const ctx = await startTestServer();
+  try {
+    await ctx.req('/auth/setup', {
+      method: 'POST',
+      body: {
+        username: 'admin.gas',
+        full_name: 'Admin GAS',
+        password: 'Password123',
+      },
+    });
+    const login = await ctx.req('/auth/login', {
+      method: 'POST',
+      body: { username: 'admin.gas', password: 'Password123' },
+    });
+    assert.equal(login.status, 200);
+    const token = login.data.token as string;
+
+    // Fresh DB seeds google_sheets_auto_sync = '1'
+    const autoSeed = ctx.db
+      .prepare("SELECT value FROM library_settings WHERE key = 'google_sheets_auto_sync'")
+      .get() as { value: string } | undefined;
+    assert.equal(autoSeed?.value, '1');
+
+    // URL validation & normalization
+    assert.throws(
+      () => parseAppsScriptUrl('https://docs.google.com/spreadsheets/d/abc123/edit'),
+      /Google Spreadsheet/i
+    );
+    assert.throws(
+      () => parseAppsScriptUrl('https://script.google.com/macros/s/AKfycbTest/dev'),
+      /\/exec/i
+    );
+    assert.equal(
+      parseAppsScriptUrl('https://script.google.com/macros/s/AKfycbValidId12345/exec?foo=bar'),
+      'https://script.google.com/macros/s/AKfycbValidId12345/exec'
+    );
+
+    // Even if google_sheets_auto_sync row was removed, connected Apps Script defaults autoSync to true
+    ctx.db
+      .prepare("INSERT OR REPLACE INTO library_settings (key, value) VALUES ('google_apps_script_url', 'https://script.google.com/macros/s/AKfycbValidId12345/exec')")
+      .run();
+    ctx.db
+      .prepare("INSERT OR REPLACE INTO library_settings (key, value) VALUES ('google_apps_script_token', 'tok-test-123456')")
+      .run();
+    ctx.db.prepare("DELETE FROM library_settings WHERE key = 'google_sheets_auto_sync'").run();
+
+    const stDefault = getSheetsIntegrationStatus(ctx.db);
+    assert.equal(stDefault.connected, true);
+    assert.equal(stDefault.mode, 'apps_script');
+    assert.equal(stDefault.autoSync, true);
+
+    // Webhook ping action returns status without mutating data
+    const pingRes = await ctx.req('/sheets/webhook', {
+      method: 'POST',
+      body: {
+        token: 'tok-test-123456',
+        action: 'ping',
+      },
+    });
+    assert.equal(pingRes.status, 200);
+    assert.equal(pingRes.data.ok, true);
+    assert.equal(pingRes.data.action, 'ping');
+    assert.equal(pingRes.data.autoSync, true);
+
+    // Test retry on transient 503 + remote trigger installation & HTML error classification
+    const originalFetch = globalThis.fetch;
+    let attemptCount = 0;
+    try {
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (!urlStr.includes('script.google.com')) {
+          return originalFetch(input, init);
+        }
+        attemptCount += 1;
+        if (attemptCount === 1) {
+          return new Response('Service Unavailable', { status: 503 });
+        }
+        return new Response(
+          JSON.stringify({ ok: true, triggersInstalled: true, autoSyncOnChange: true, triggerError: '' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const trigRes = await ctx.req('/sheets/install-triggers', {
+        method: 'POST',
+        token,
+      });
+      assert.equal(trigRes.status, 200);
+      assert.equal(trigRes.data.triggersInstalled, true);
+      assert.equal(attemptCount, 2);
+
+      const stAfterTrig = await ctx.req('/sheets/status', { token });
+      assert.equal(stAfterTrig.data.triggersInstalled, true);
+
+      // HTML ServiceLogin classification
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (!urlStr.includes('script.google.com')) {
+          return originalFetch(input, init);
+        }
+        return new Response('<html><title>Sign in</title>accounts.google.com/ServiceLogin</html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html' },
+        });
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () => installAppsScriptAutoTriggersRemote(ctx.db, 'admin.gas'),
+        /Anyone|Siapa saja|login Google/i
+      );
+
+      // Also verify connectAppsScriptBridge sends ensureTriggers and preserves non-loopback appUrl
+      let capturedBodies: any[] = [];
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (!urlStr.includes('script.google.com')) {
+          return originalFetch(input, init);
+        }
+        const parsedBody = JSON.parse(String(init?.body || '{}'));
+        capturedBodies.push(parsedBody);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            spreadsheetId: 'sheet-id-999',
+            spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet-id-999/edit',
+            title: 'DB Test Vercel',
+            triggersInstalled: true,
+            autoSyncOnChange: true,
+            valueRanges: [],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }) as typeof fetch;
+
+      const bridgeRes = await connectAppsScriptBridge(
+        ctx.db,
+        'https://script.google.com/macros/s/AKfycbValidId12345/exec',
+        'push',
+        'admin.gas',
+        undefined,
+        'https://katalogbuku.vercel.app'
+      );
+      assert.equal(bridgeRes.triggersInstalled, true);
+      assert.equal(capturedBodies[0]?.ensureTriggers, true);
+      assert.equal(capturedBodies[0]?.appUrl, 'https://katalogbuku.vercel.app');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('Vercel API URL restoration and cross-instance staff session authentication', async () => {
+  // Verify Vercel rewrite path restoration
+  assert.equal(restoreApiRequestUrl('/api/index?__sipus_path=auth/login'), '/api/auth/login');
+  assert.equal(
+    restoreApiRequestUrl('/api/index?__sipus_path=books&q=matematika&page=2'),
+    '/api/books?q=matematika&page=2'
+  );
+  assert.equal(restoreApiRequestUrl('/api/health'), '/api/health');
+
+  // Verify cross-lambda stateless v1 token works when bundled SQLite is copied to two serverless instances
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sipus-vercel-sess-'));
+  const dbPathA = path.join(tmpDir, 'lambda-a.sqlite');
+  const dbPathB = path.join(tmpDir, 'lambda-b.sqlite');
+  const dbA = createDatabase(dbPathA);
+  try {
+    const appA = createSipusApp(dbA, { backupDir: path.join(tmpDir, 'bkpA') });
+    const srvA = await new Promise<import('node:http').Server>((resolve) => {
+      const s = appA.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const portA = (srvA.address() as AddressInfo).port;
+    const baseA = `http://127.0.0.1:${portA}/api`;
+
+    await fetch(`${baseA}/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'SIPUS-Client' },
+      body: JSON.stringify({
+        username: 'petugas.vercel',
+        full_name: 'Petugas Vercel',
+        password: 'Password123',
+      }),
+    });
+
+    const loginRes = await fetch(`${baseA}/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'SIPUS-Client' },
+      body: JSON.stringify({ username: 'petugas.vercel', password: 'Password123' }),
+    });
+    const loginJson = (await loginRes.json()) as { token: string; user: { username: string } };
+    assert.equal(loginRes.status, 200);
+    assert.ok(loginJson.token.startsWith('v1.'));
+    assert.equal(loginJson.user.username, 'petugas.vercel');
+
+    await new Promise<void>((resolve) => srvA.close(() => resolve()));
+    // Copy DB before session was created OR clear sessions table in instance B to simulate another cold lambda
+    dbA.close();
+    fs.copyFileSync(dbPathA, dbPathB);
+
+    const dbB = createDatabase(dbPathB);
+    try {
+      dbB.prepare('DELETE FROM sessions').run();
+      const appB = createSipusApp(dbB, { backupDir: path.join(tmpDir, 'bkpB') });
+      const srvB = await new Promise<import('node:http').Server>((resolve) => {
+        const s = appB.listen(0, '127.0.0.1', () => resolve(s));
+      });
+      const portB = (srvB.address() as AddressInfo).port;
+      const baseB = `http://127.0.0.1:${portB}/api`;
+
+      // Token minted on lambda A is accepted on lambda B even without row in sessions table
+      const statusB = await fetch(`${baseB}/auth/status`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      const statusJson = (await statusB.json()) as { user: { username: string } | null };
+      assert.equal(statusB.status, 200);
+      assert.equal(statusJson.user?.username, 'petugas.vercel');
+
+      // Logout on lambda B tombstones the token hash so subsequent requests fail
+      const logoutB = await fetch(`${baseB}/auth/logout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${loginJson.token}`,
+          'X-Requested-With': 'SIPUS-Client',
+        },
+      });
+      assert.equal(logoutB.status, 200);
+
+      const statusAfterLogout = await fetch(`${baseB}/auth/status`, {
+        headers: { Authorization: `Bearer ${loginJson.token}` },
+      });
+      const afterJson = (await statusAfterLogout.json()) as { user: { username: string } | null };
+      assert.equal(afterJson.user, null);
+
+      await new Promise<void>((resolve) => srvB.close(() => resolve()));
+    } finally {
+      dbB.close();
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 
 
 

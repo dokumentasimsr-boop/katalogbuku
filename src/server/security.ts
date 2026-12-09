@@ -11,6 +11,37 @@ export interface AuthenticatedRequest extends Request {
   sessionTokenHash?: string;
 }
 
+function getSessionSecret(db?: DatabaseSync): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret) return envSecret;
+  if (db) {
+    try {
+      const row = db
+        .prepare("SELECT value FROM library_settings WHERE key = 'sipus_session_secret'")
+        .get() as { value: string } | undefined;
+      if (row?.value) return row.value;
+      const generated = crypto.randomBytes(32).toString('hex');
+      db.prepare(
+        `INSERT INTO library_settings (key, value, updated_by)
+         VALUES ('sipus_session_secret', ?, 'system-init')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'system-init'
+         WHERE library_settings.value = ''`
+      ).run(generated);
+      const saved = db
+        .prepare("SELECT value FROM library_settings WHERE key = 'sipus_session_secret'")
+        .get() as { value: string } | undefined;
+      if (saved?.value) return saved.value;
+    } catch {
+      // Fallback to in-memory secret if DB lookup fails
+    }
+  }
+  return RUNTIME_SESSION_SECRET;
+}
+
+function computePasswordVersion(passwordHash: string): string {
+  return crypto.createHash('sha256').update(String(passwordHash || '')).digest('hex').slice(0, 16);
+}
+
 export function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');
@@ -35,15 +66,29 @@ export function validatePasswordStrength(password: string): string | null {
   return null;
 }
 
-export function hashSessionToken(token: string): string {
-  return crypto.createHmac('sha256', RUNTIME_SESSION_SECRET).update(token).digest('hex');
+export function hashSessionToken(token: string, db?: DatabaseSync): string {
+  return crypto.createHmac('sha256', getSessionSecret(db)).update(token).digest('hex');
 }
 
 export function createSession(db: DatabaseSync, userId: number, timeoutMinutes = 480): { token: string; expiresAt: string } {
-  const token = crypto.randomBytes(32).toString('hex');
-  const tokenHash = hashSessionToken(token);
-  const expiresDate = new Date(Date.now() + timeoutMinutes * 60_000);
-  const expiresAt = expiresDate.toISOString();
+  const userRow = db.prepare('SELECT password_hash FROM users WHERE id = ?').get(userId) as
+    | { password_hash: string }
+    | undefined;
+  const issuedAt = Date.now();
+  const expMs = issuedAt + timeoutMinutes * 60_000;
+  const expiresAt = new Date(expMs).toISOString();
+  const payload = {
+    uid: userId,
+    sid: crypto.randomBytes(12).toString('hex'),
+    iat: issuedAt,
+    exp: expMs,
+    pv: computePasswordVersion(userRow?.password_hash || ''),
+  };
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret(db)).update(encoded).digest('base64url');
+  const token = `v1.${encoded}.${sig}`;
+  const tokenHash = hashSessionToken(token, db);
+
   db.prepare('INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)').run(
     userId,
     tokenHash,
@@ -52,8 +97,14 @@ export function createSession(db: DatabaseSync, userId: number, timeoutMinutes =
   return { token, expiresAt };
 }
 
-export function revokeSession(db: DatabaseSync, tokenHash: string): void {
-  db.prepare("UPDATE sessions SET revoked_at = datetime('now') WHERE token_hash = ?").run(tokenHash);
+export function revokeSession(db: DatabaseSync, tokenHash: string, userId?: number): void {
+  const info = db.prepare("UPDATE sessions SET revoked_at = datetime('now') WHERE token_hash = ?").run(tokenHash);
+  if (Number(info.changes || 0) === 0 && userId) {
+    db.prepare(
+      `INSERT OR IGNORE INTO sessions (user_id, token_hash, expires_at, revoked_at)
+       VALUES (?, ?, datetime('now', '+1 day'), datetime('now'))`
+    ).run(userId, tokenHash);
+  }
 }
 
 export function parseCookies(req: Request): Record<string, string> {
@@ -119,31 +170,94 @@ export function extractTokenFromRequest(req: Request): { token: string | null; v
   return { token: null, viaCookie: false };
 }
 
+function verifyStatelessSessionToken(db: DatabaseSync, token: string): AuthUser | null {
+  if (!token.startsWith('v1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !sig) return null;
+
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret(db)).update(encoded).digest('base64url');
+  const a = Buffer.from(sig, 'utf8');
+  const b = Buffer.from(expectedSig, 'utf8');
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return null;
+  }
+
+  let parsed: { uid?: unknown; exp?: unknown; pv?: unknown };
+  try {
+    parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+
+  if (
+    typeof parsed.uid !== 'number' ||
+    !Number.isInteger(parsed.uid) ||
+    typeof parsed.exp !== 'number' ||
+    parsed.exp <= Date.now()
+  ) {
+    return null;
+  }
+
+  const userRow = db
+    .prepare(
+      'SELECT id, username, full_name, email, role, is_active, last_login_at, password_hash FROM users WHERE id = ?'
+    )
+    .get(parsed.uid) as (AuthUser & { password_hash: string }) | undefined;
+
+  if (!userRow || userRow.is_active !== 1) return null;
+  if (typeof parsed.pv === 'string' && parsed.pv !== computePasswordVersion(userRow.password_hash)) {
+    return null;
+  }
+
+  return {
+    id: userRow.id,
+    username: userRow.username,
+    full_name: userRow.full_name,
+    email: userRow.email,
+    role: userRow.role,
+    is_active: userRow.is_active,
+    last_login_at: userRow.last_login_at,
+  };
+}
+
 export function attachAuthMiddleware(db: DatabaseSync) {
   return (req: AuthenticatedRequest, _res: Response, next: NextFunction) => {
     const { token } = extractTokenFromRequest(req);
     if (!token) return next();
 
-    const tokenHash = hashSessionToken(token);
+    const tokenHash = hashSessionToken(token, db);
     const row = db
       .prepare(
-        `SELECT u.id, u.username, u.full_name, u.email, u.role, u.is_active, u.last_login_at, s.expires_at
+        `SELECT u.id, u.username, u.full_name, u.email, u.role, u.is_active, u.last_login_at,
+                s.expires_at, s.revoked_at
          FROM sessions s
          JOIN users u ON u.id = s.user_id
-         WHERE s.token_hash = ? AND s.revoked_at IS NULL`
+         WHERE s.token_hash = ?`
       )
-      .get(tokenHash) as (AuthUser & { expires_at: string }) | undefined;
+      .get(tokenHash) as (AuthUser & { expires_at: string; revoked_at: string | null }) | undefined;
 
-    if (row && row.is_active === 1 && new Date(row.expires_at).getTime() > Date.now()) {
-      req.user = {
-        id: row.id,
-        username: row.username,
-        full_name: row.full_name,
-        email: row.email,
-        role: row.role,
-        is_active: row.is_active,
-        last_login_at: row.last_login_at,
-      };
+    if (row) {
+      if (!row.revoked_at && row.is_active === 1 && new Date(row.expires_at).getTime() > Date.now()) {
+        req.user = {
+          id: row.id,
+          username: row.username,
+          full_name: row.full_name,
+          email: row.email,
+          role: row.role,
+          is_active: row.is_active,
+          last_login_at: row.last_login_at,
+        };
+        req.sessionTokenHash = tokenHash;
+      }
+      return next();
+    }
+
+    // Cross-instance fallback (e.g. serverless multi-lambda): verify signed token against active user
+    const statelessUser = verifyStatelessSessionToken(db, token);
+    if (statelessUser) {
+      req.user = statelessUser;
       req.sessionTokenHash = tokenHash;
     }
     next();

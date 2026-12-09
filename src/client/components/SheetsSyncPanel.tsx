@@ -38,6 +38,7 @@ export interface SheetsStatusData {
   spreadsheetUrl: string;
   spreadsheetTitle: string;
   autoSync: boolean;
+  triggersInstalled?: boolean;
   lastSyncAt: string;
   pullSeq?: number;
   dirty?: boolean;
@@ -88,6 +89,7 @@ export function SheetsSyncPanel({
     spreadsheetUrl: '',
     spreadsheetTitle: '',
     autoSync: false,
+    triggersInstalled: false,
     lastSyncAt: '',
     pullSeq: 0,
     dirty: false,
@@ -305,6 +307,32 @@ export function SheetsSyncPanel({
     }
   };
 
+  const handleInstallTriggers = async () => {
+    setBusy(true);
+    try {
+      const res = await apiRequest<{
+        triggersInstalled: boolean;
+        autoSyncOnChange: boolean;
+        triggerError?: string;
+      }>('/sheets/install-triggers', { method: 'POST' });
+      loadStatus();
+      notifyGlobalStatus();
+      if (res.triggersInstalled) {
+        showToast('Trigger Auto-Sync real-time pada Spreadsheet berhasil dipasang dan aktif.');
+      } else {
+        showToast(
+          res.triggerError ||
+            'Trigger belum dapat dipasang otomatis. Buka Spreadsheet -> SIPUS Perpustakaan -> Pasang Trigger Auto-Sync Real-Time.',
+          'info'
+        );
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal memverifikasi trigger Apps Script.', 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const canRunSyncAction = !status.requiresGoogleLogin || googleAuth.hasToken;
   const modeDescription =
     status.mode === 'apps_script'
@@ -405,8 +433,14 @@ export function SheetsSyncPanel({
                 </span>
               </div>
               <p className="text-slate-500">
-                Setiap perubahan dari website langsung terkirim ke Spreadsheet, dan edit langsung di Spreadsheet otomatis
-                ditarik setiap beberapa detik lalu memperbarui seluruh halaman terkait.
+                Secara bawaan (default), setiap perubahan dari website maupun edit langsung di Spreadsheet otomatis
+                tersinkronisasi 2 arah.{' '}
+                {status.mode === 'apps_script' && (
+                  <span className={status.triggersInstalled ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
+                    Status Trigger Sheet:{' '}
+                    {status.triggersInstalled ? 'Terpasang Aktif' : 'Belum Terverifikasi (klik tombol trigger di bawah)'}.
+                  </span>
+                )}
               </p>
             </div>
 
@@ -456,6 +490,15 @@ export function SheetsSyncPanel({
                 <div className="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
+                    onClick={handleInstallTriggers}
+                    disabled={busy}
+                    className="px-3 py-1.5 border border-emerald-300 bg-emerald-50 text-emerald-800 rounded-lg hover:bg-emerald-100 disabled:opacity-50 font-medium inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${busy ? 'animate-spin' : ''}`} />
+                    <span>Pasang / Verifikasi Trigger Auto-Sync</span>
+                  </button>
+                  <button
+                    type="button"
                     onClick={handleCopyScript}
                     className="px-3 py-1.5 bg-emerald-700 text-white rounded-lg hover:bg-emerald-800 font-medium inline-flex items-center gap-1.5"
                   >
@@ -482,8 +525,9 @@ export function SheetsSyncPanel({
               </div>
               <p className="text-slate-500">
                 Setelah memperbarui kode di <strong>Ekstensi → Apps Script</strong> lalu{' '}
-                <strong>Terapkan → Kelola deployment → Edit → Versi baru</strong>, buka Spreadsheet dan pilih menu{' '}
-                <strong>SIPUS Perpustakaan → Pasang Trigger Auto-Sync Real-Time</strong> agar edit langsung dari Sheet
+                <strong>Terapkan → Kelola deployment → Edit → Versi baru</strong>, klik{' '}
+                <strong>Pasang / Verifikasi Trigger Auto-Sync</strong> di atas (atau melalui menu di Spreadsheet:{' '}
+                <strong>SIPUS Perpustakaan → Pasang Trigger Auto-Sync Real-Time</strong>) agar edit langsung dari Sheet
                 otomatis terkirim seketika ke website.
               </p>
               {showScriptCode && (

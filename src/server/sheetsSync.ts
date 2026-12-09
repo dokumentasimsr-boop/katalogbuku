@@ -280,13 +280,19 @@ export function parseAppsScriptUrl(input: string): string {
   } catch {
     throw new Error('URL Web App Google Apps Script tidak valid.');
   }
+  if (parsed.hostname.includes('docs.google.com') && parsed.pathname.includes('/spreadsheets/')) {
+    throw new Error('URL tersebut adalah tautan Google Spreadsheet, bukan URL Web App Apps Script (.../exec).');
+  }
   if (parsed.protocol !== 'https:' || parsed.hostname !== 'script.google.com') {
     throw new Error('URL harus berasal dari https://script.google.com/macros/...');
+  }
+  if (parsed.pathname.endsWith('/dev')) {
+    throw new Error('Gunakan URL Deployment Web App yang berakhiran /exec, bukan URL uji coba /dev.');
   }
   if (!parsed.pathname.includes('/macros/') || !parsed.pathname.endsWith('/exec')) {
     throw new Error('Gunakan URL Deployment Web App yang berakhiran /exec.');
   }
-  return parsed.toString();
+  return `${parsed.origin}${parsed.pathname}`;
 }
 
 async function sheetsFetch(url: string, accessToken: string, init: RequestInit = {}) {
@@ -315,32 +321,108 @@ async function sheetsFetch(url: string, accessToken: string, init: RequestInit =
   return json;
 }
 
-async function appsScriptFetch(url: string, bodyPayload: Record<string, unknown>) {
-  const res = await fetch(url, {
-    method: 'POST',
-    redirect: 'follow',
-    signal: AbortSignal.timeout(25_000),
-    headers: {
-      'Content-Type': 'text/plain;charset=utf-8',
-    },
-    body: JSON.stringify(bodyPayload),
-  });
-  const text = await res.text();
-  if (text.trimStart().startsWith('<')) {
-    throw new Error(
-      'URL Apps Script meminta login Google. Saat Deploy Web App di Google Sheets, pilih "Execute as: Me" dan "Who has access: Anyone (Siapa saja)".'
-    );
+function isRetryableAppsScriptFailure(status: number, message: string): boolean {
+  if (status === 429 || status === 502 || status === 503 || status === 504) {
+    return true;
   }
-  let json: any = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    throw new Error(`Respons Apps Script tidak valid (HTTP ${res.status}).`);
+  const lower = message.toLowerCase();
+  return (
+    lower.includes('could not obtain lock') ||
+    lower.includes('service invoked too many times') ||
+    lower.includes('timeout') ||
+    lower.includes('timed out') ||
+    lower.includes('econnreset') ||
+    lower.includes('fetch failed')
+  );
+}
+
+function classifyAppsScriptHtmlError(status: number, htmlText: string): string {
+  const lower = htmlText.toLowerCase();
+  if (
+    lower.includes('servicelogin') ||
+    lower.includes('accounts.google.com') ||
+    lower.includes('sign in') ||
+    lower.includes('authorization is required') ||
+    lower.includes('ijin diperlukan') ||
+    lower.includes('izin diperlukan')
+  ) {
+    return 'URL Apps Script meminta login Google. Saat Deploy Web App di Google Sheets, pilih "Execute as: Me" dan "Who has access: Anyone (Siapa saja)".';
   }
-  if (!res.ok || !json || json.ok === false) {
-    throw new Error(json?.error || `Apps Script error (HTTP ${res.status})`);
+  if (status === 404 || lower.includes('page not found') || lower.includes('unable to open the file')) {
+    return 'URL Web App Apps Script tidak ditemukan (HTTP 404). Pastikan URL .../exec sudah benar dan deployment masih aktif.';
   }
-  return json;
+  if (lower.includes('script function not found')) {
+    return 'Fungsi doPost/doGet belum ditemukan pada Apps Script. Pastikan seluruh kode SIPUS Code.gs sudah ditempel dan disimpan.';
+  }
+  return `Apps Script mengembalikan halaman error HTML (HTTP ${status}). Periksa kembali deployment Web App di Google Sheets.`;
+}
+
+async function appsScriptFetch(
+  url: string,
+  bodyPayload: Record<string, unknown>,
+  options?: { timeoutMs?: number; maxAttempts?: number }
+) {
+  const timeoutMs = options?.timeoutMs ?? 40_000;
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 3);
+  let lastError: Error | null = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        redirect: 'follow',
+        signal: AbortSignal.timeout(timeoutMs),
+        headers: {
+          'Content-Type': 'text/plain;charset=utf-8',
+        },
+        body: JSON.stringify(bodyPayload),
+      });
+      const text = await res.text();
+      if (text.trimStart().startsWith('<')) {
+        const htmlMsg = classifyAppsScriptHtmlError(res.status, text);
+        const retryableHtml = res.status >= 500 || res.status === 429;
+        if (retryableHtml && attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw new Error(htmlMsg);
+      }
+
+      let json: any = null;
+      try {
+        json = text ? JSON.parse(text) : null;
+      } catch {
+        const parseErr = new Error(`Respons Apps Script tidak valid (HTTP ${res.status}).`);
+        if (isRetryableAppsScriptFailure(res.status, parseErr.message) && attempt < maxAttempts) {
+          lastError = parseErr;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw parseErr;
+      }
+
+      if (!res.ok || !json || json.ok === false) {
+        const errMsg = json?.error || `Apps Script error (HTTP ${res.status})`;
+        if (isRetryableAppsScriptFailure(res.status, errMsg) && attempt < maxAttempts) {
+          lastError = new Error(errMsg);
+          await new Promise((r) => setTimeout(r, 500 * attempt));
+          continue;
+        }
+        throw new Error(errMsg);
+      }
+      return json;
+    } catch (err) {
+      const e = err instanceof Error ? err : new Error(String(err));
+      lastError = e;
+      if (attempt < maxAttempts && isRetryableAppsScriptFailure(0, e.message)) {
+        await new Promise((r) => setTimeout(r, 500 * attempt));
+        continue;
+      }
+      throw e;
+    }
+  }
+
+  throw lastError || new Error('Gagal menghubungi Web App Google Apps Script.');
 }
 
 let cachedServiceToken: { token: string; expiresAt: number } | null = null;
@@ -1082,7 +1164,7 @@ export function generateAppsScriptCode(syncToken: string, appUrl = ''): string {
   const safeToken = String(syncToken || '').replace(/['\\\r\n]/g, '');
   const safeAppUrl = String(appUrl || '').replace(/['\\\r\n]/g, '').replace(/\/+$/, '');
   return `// ============================================================================
-// SIPUS BRIDGE — GOOGLE APPS SCRIPT (VERSI TERBARU AUTO-SYNC 2 ARAH REAL-TIME)
+// SIPUS BRIDGE — GOOGLE APPS SCRIPT (AUTO-SYNC ON CHANGE BY DEFAULT 2 ARAH)
 // ============================================================================
 // Cara Pasang (Sekali Saja):
 // 1. Buka Google Spreadsheet -> Ekstensi -> Apps Script -> tempel seluruh kode ini.
@@ -1091,14 +1173,15 @@ export function generateAppsScriptCode(syncToken: string, appUrl = ''): string {
 // 4. Jalankan sebagai: Saya (Me) | Yang memiliki akses: Siapa saja (Anyone).
 // 5. Salin URL Web App (.../exec) lalu tempel di menu SIPUS:
 //    Pengaturan & Audit -> Sinkronisasi Spreadsheet -> Mode Tanpa Login (Apps Script).
-// 6. (Opsional untuk update instan saat edit langsung di Sheet):
-//    Muat ulang tab Google Spreadsheet -> klik menu "SIPUS Perpustakaan" ->
-//    "Pasang Trigger Auto-Sync Real-Time".
+// 6. Trigger Auto-Sync pada perubahan (onEdit, onChange, & berkala) AKTIF OTOMATIS
+//    secara default; Anda juga bisa memverifikasinya lewat menu Spreadsheet:
+//    "SIPUS Perpustakaan -> Pasang Trigger Auto-Sync Real-Time".
 // ============================================================================
 
 var SIPUS_SYNC_TOKEN = '${safeToken}';
 var SIPUS_APP_URL = '${safeAppUrl}';
-var SIPUS_SCHEMA_VERSION = '2026.12-SO';
+var SIPUS_AUTO_SYNC_DEFAULT = '1';
+var SIPUS_SCHEMA_VERSION = '2026.12-GAS2';
 var SIPUS_TAB_NAMES = [
   'Judul_Koleksi',
   'Eksemplar',
@@ -1119,17 +1202,31 @@ var SIPUS_TAB_NAMES = [
   'Master_Kelas_Rak_Kategori'
 ];
 
+function isLoopbackAppUrl_(url) {
+  var u = String(url || '').trim().toLowerCase();
+  return /^https?:\\/\\/(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\])(:\\d+)?(\\/|$)/i.test(u);
+}
+
 function getSipusConfig_() {
   var props = PropertiesService.getScriptProperties();
+  var storedUrl = (props.getProperty('SIPUS_APP_URL') || SIPUS_APP_URL || '').replace(/\\/+$/, '');
+  if (isLoopbackAppUrl_(storedUrl) && SIPUS_APP_URL && !isLoopbackAppUrl_(SIPUS_APP_URL)) {
+    storedUrl = SIPUS_APP_URL.replace(/\\/+$/, '');
+  }
   return {
     token: props.getProperty('SIPUS_SYNC_TOKEN') || SIPUS_SYNC_TOKEN,
-    appUrl: (props.getProperty('SIPUS_APP_URL') || SIPUS_APP_URL || '').replace(/\\/+$/, '')
+    appUrl: storedUrl,
+    autoSyncOnChange: (props.getProperty('SIPUS_AUTO_SYNC_ON_CHANGE') || SIPUS_AUTO_SYNC_DEFAULT) !== '0'
   };
+}
+
+function isAutoSyncOnChangeEnabled_() {
+  return getSipusConfig_().autoSyncOnChange;
 }
 
 function saveSipusAppUrl_(url) {
   var cleaned = String(url || '').trim().replace(/\\/+$/, '');
-  if (cleaned && /^https?:\\/\\//i.test(cleaned)) {
+  if (cleaned && /^https?:\\/\\//i.test(cleaned) && !isLoopbackAppUrl_(cleaned)) {
     PropertiesService.getScriptProperties().setProperty('SIPUS_APP_URL', cleaned);
   }
 }
@@ -1165,9 +1262,13 @@ function getColumnOptionsByHeader_(tabName, headerName) {
   return null;
 }
 
-function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged) {
+function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged, prevValidatedRows) {
   var maxCols = headers.length;
-  if (maxCols < 1) return;
+  if (maxCols < 1) return prevValidatedRows || 0;
+  var targetRows = Math.max(rowCount, 200);
+  if (!headerChanged && prevValidatedRows >= targetRows) {
+    return prevValidatedRows;
+  }
 
   var t = String(tabName || '').trim().toLowerCase();
   var headerBg = '#0F3D2E';
@@ -1185,8 +1286,6 @@ function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged)
     .setFontWeight('bold')
     .setVerticalAlignment('middle');
 
-  // Pasang validasi dropdown dinamis sesuai nama kolom terbaru (hanya jika row data >= 1)
-  var targetRows = Math.max(rowCount, 200);
   if (headerChanged) {
     sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), Math.max(sh.getMaxColumns(), 1)).clearDataValidations();
   }
@@ -1208,6 +1307,7 @@ function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged)
       // Abaikan bila lebar otomatis melebihi batas waktu
     }
   }
+  return targetRows;
 }
 
 function readAllSipusTabs_(tabs) {
@@ -1223,12 +1323,15 @@ function readAllSipusTabs_(tabs) {
     var clean = sh.getRange(1, 1, lastRow, lastCol).getDisplayValues();
     return { range: name + '!A:ZZ', values: clean };
   });
+  var triggerCheck = ensureSipusAutoTriggers_(false);
   return {
     ok: true,
     schemaVersion: SIPUS_SCHEMA_VERSION,
     spreadsheetId: ss.getId(),
     spreadsheetUrl: ss.getUrl(),
     title: ss.getName(),
+    autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+    triggersInstalled: triggerCheck.installed,
     valueRanges: valueRanges
   };
 }
@@ -1236,14 +1339,15 @@ function readAllSipusTabs_(tabs) {
 function writeSipusPayloadToSheet_(payload) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var cache = CacheService.getScriptCache();
-  cache.put('SIPUS_INTERNAL_WRITE', '1', 20);
+  var props = PropertiesService.getScriptProperties();
+  cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
+  props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
   try {
     if (payload.appUrl) {
       saveSipusAppUrl_(payload.appUrl);
     }
     var data = payload.data || {};
     var tabNames = Object.keys(data);
-    var props = PropertiesService.getScriptProperties();
 
     for (var i = 0; i < tabNames.length; i++) {
       var name = tabNames[i];
@@ -1263,7 +1367,9 @@ function writeSipusPayloadToSheet_(payload) {
       var maxCols = rows[0].length;
       var headers = rows[0].map(function(h) { return String(h === null || h === undefined ? '' : h); });
       var headerKey = 'SIPUS_HDR_' + name;
+      var vrowsKey = 'SIPUS_VROWS_' + name;
       var prevHeaderStr = props.getProperty(headerKey) || '';
+      var prevValidatedRows = Number(props.getProperty(vrowsKey) || '0') || 0;
       var curHeaderStr = headers.join('|');
       var headerChanged = isNewSheet || prevHeaderStr !== curHeaderStr;
 
@@ -1291,23 +1397,37 @@ function writeSipusPayloadToSheet_(payload) {
       rng.setNumberFormat('@');
       rng.setValues(formatted);
 
-      applySipusTabFormatting_(sh, name, headers, Math.max(0, formatted.length - 1), headerChanged);
+      var newValidatedRows = applySipusTabFormatting_(
+        sh,
+        name,
+        headers,
+        Math.max(0, formatted.length - 1),
+        headerChanged,
+        prevValidatedRows
+      );
       if (headerChanged) {
         props.setProperty(headerKey, curHeaderStr);
+      }
+      if (newValidatedRows !== prevValidatedRows) {
+        props.setProperty(vrowsKey, String(newValidatedRows));
       }
     }
 
     SpreadsheetApp.flush();
+    var triggerCheck = ensureSipusAutoTriggers_(false);
     return {
       ok: true,
       schemaVersion: SIPUS_SCHEMA_VERSION,
       spreadsheetId: ss.getId(),
       spreadsheetUrl: ss.getUrl(),
       title: ss.getName(),
+      autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+      triggersInstalled: triggerCheck.installed,
       syncedAt: new Date().toISOString()
     };
   } finally {
-    cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
+    props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
+    cache.put('SIPUS_INTERNAL_WRITE', '1', 5);
   }
 }
 
@@ -1318,13 +1438,16 @@ function doGet(e) {
     var action = String(p.action || 'pull').toLowerCase();
     if (action === 'ping' || action === 'status') {
       var ss = SpreadsheetApp.getActiveSpreadsheet();
+      var trig = ensureSipusAutoTriggers_(false);
       return jsonOut_({
         ok: true,
         schemaVersion: SIPUS_SCHEMA_VERSION,
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
         title: ss.getName(),
-        appUrl: getSipusConfig_().appUrl
+        appUrl: getSipusConfig_().appUrl,
+        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        triggersInstalled: trig.installed
       });
     }
     var tabs = String(p.tabs || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
@@ -1343,17 +1466,40 @@ function doPost(e) {
     if (payload.appUrl) {
       saveSipusAppUrl_(payload.appUrl);
     }
+    if (payload.action === 'set_auto_sync') {
+      var props = PropertiesService.getScriptProperties();
+      props.setProperty('SIPUS_AUTO_SYNC_ON_CHANGE', payload.enabled === false ? '0' : '1');
+      var trigSet = ensureSipusAutoTriggers_(payload.enabled !== false);
+      return jsonOut_({
+        ok: true,
+        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        triggersInstalled: trigSet.installed
+      });
+    }
+    if (payload.action === 'install_triggers') {
+      var trigInstall = ensureSipusAutoTriggers_(true);
+      return jsonOut_({
+        ok: true,
+        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        triggersInstalled: trigInstall.installed,
+        triggerError: trigInstall.error || ''
+      });
+    }
     if (payload.action === 'pull') {
       return jsonOut_(readAllSipusTabs_(payload.tabs || []));
     }
     if (payload.action === 'ping') {
       var ss = SpreadsheetApp.getActiveSpreadsheet();
+      var trigPing = ensureSipusAutoTriggers_(Boolean(payload.ensureTriggers));
       return jsonOut_({
         ok: true,
         schemaVersion: SIPUS_SCHEMA_VERSION,
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
-        title: ss.getName()
+        title: ss.getName(),
+        appUrl: getSipusConfig_().appUrl,
+        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        triggersInstalled: trigPing.installed
       });
     }
     return jsonOut_(writeSipusPayloadToSheet_(payload));
@@ -1369,14 +1515,20 @@ function doPost(e) {
 // ============================================================================
 
 function onOpen() {
+  ensureSipusAutoTriggers_(false);
   try {
+    var autoLabel = isAutoSyncOnChangeEnabled_()
+      ? 'Jeda Auto-Sync Saat Perubahan'
+      : 'Aktifkan Auto-Sync Saat Perubahan';
     SpreadsheetApp.getUi()
       .createMenu('SIPUS Perpustakaan')
       .addItem('Kirim Perubahan Sheet ke SIPUS Sekarang', 'sipusSyncPushToServer')
       .addItem('Tarik Data Terbaru dari SIPUS Sekarang', 'sipusSyncPullFromServer')
       .addSeparator()
+      .addItem(autoLabel, 'toggleSipusAutoSync')
       .addItem('Pasang Trigger Auto-Sync Real-Time', 'installSipusAutoTriggers')
       .addItem('Atur URL Server SIPUS', 'configureSipusServerUrl')
+      .addItem('Uji Koneksi ke Server SIPUS', 'testSipusConnection')
       .addToUi();
   } catch (_err) {
     // Abaikan jika dipanggil di luar konteks UI
@@ -1388,32 +1540,59 @@ function notifySipusServer_(mode, meta) {
   if (!cfg.appUrl) {
     return { ok: false, skipped: true, reason: 'URL server SIPUS belum diatur.' };
   }
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var endpoint = cfg.appUrl + '/api/sheets/webhook';
-  var body = {
-    token: cfg.token,
-    action: mode || 'sync',
-    spreadsheetId: ss.getId(),
-    changedSheet: (meta && meta.changedSheet) || ''
-  };
-  var res = UrlFetchApp.fetch(endpoint, {
-    method: 'post',
-    contentType: 'application/json',
-    payload: JSON.stringify(body),
-    muteHttpExceptions: true
-  });
-  var code = res.getResponseCode();
-  var text = res.getContentText() || '{}';
-  var json = {};
+  if (isLoopbackAppUrl_(cfg.appUrl)) {
+    return { ok: false, skipped: true, reason: 'URL server masih localhost; hubungkan dari domain publik/Vercel agar Spreadsheet dapat mengirim webhook.' };
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    return { ok: true, coalesced: true };
+  }
   try {
-    json = JSON.parse(text);
-  } catch (_e) {
-    json = { ok: false, error: text };
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var endpoint = cfg.appUrl + '/api/sheets/webhook';
+    var body = {
+      token: cfg.token,
+      action: mode || 'sync',
+      spreadsheetId: ss.getId(),
+      changedSheet: (meta && meta.changedSheet) || ''
+    };
+    var options = {
+      method: 'post',
+      contentType: 'application/json',
+      headers: {
+        'X-Sipus-Sync-Token': cfg.token
+      },
+      payload: JSON.stringify(body),
+      followRedirects: true,
+      muteHttpExceptions: true
+    };
+
+    var res = UrlFetchApp.fetch(endpoint, options);
+    var code = res.getResponseCode();
+    if (code === 429 || code === 502 || code === 503 || code === 504) {
+      Utilities.sleep(800);
+      res = UrlFetchApp.fetch(endpoint, options);
+      code = res.getResponseCode();
+    }
+
+    var text = res.getContentText() || '{}';
+    if (String(text).trim().indexOf('<') === 0) {
+      throw new Error('Server SIPUS mengembalikan halaman HTML (HTTP ' + code + '). Pastikan SIPUS_APP_URL benar.');
+    }
+    var json = {};
+    try {
+      json = JSON.parse(text);
+    } catch (_e) {
+      json = { ok: false, error: text };
+    }
+    if (code < 200 || code >= 300 || json.ok === false) {
+      throw new Error(json.error || ('HTTP ' + code + ' saat menghubungi server SIPUS'));
+    }
+    return json;
+  } finally {
+    lock.releaseLock();
   }
-  if (code < 200 || code >= 300 || json.ok === false) {
-    throw new Error(json.error || ('HTTP ' + code + ' saat menghubungi server SIPUS'));
-  }
-  return json;
 }
 
 function isSipusTabName_(sheetName) {
@@ -1425,9 +1604,16 @@ function isSipusTabName_(sheetName) {
   return false;
 }
 
+function isRecentInternalWrite_() {
+  if (CacheService.getScriptCache().get('SIPUS_INTERNAL_WRITE') === '1') return true;
+  var props = PropertiesService.getScriptProperties();
+  var lastMs = Number(props.getProperty('SIPUS_LAST_INTERNAL_WRITE_MS') || '0') || 0;
+  return lastMs > 0 && (Date.now() - lastMs) < 4500;
+}
+
 function onSipusSheetEdit(e) {
   try {
-    if (CacheService.getScriptCache().get('SIPUS_INTERNAL_WRITE') === '1') return;
+    if (!isAutoSyncOnChangeEnabled_()) return;
     var sheetName = e && e.range && e.range.getSheet ? e.range.getSheet().getName() : '';
     if (sheetName && !isSipusTabName_(sheetName)) return;
     notifySipusServer_('sync', { changedSheet: sheetName });
@@ -1438,9 +1624,18 @@ function onSipusSheetEdit(e) {
 
 function onSipusSheetChange(e) {
   try {
-    if (CacheService.getScriptCache().get('SIPUS_INTERNAL_WRITE') === '1') return;
+    if (!isAutoSyncOnChangeEnabled_()) return;
+    if (isRecentInternalWrite_()) return;
     var changeType = (e && e.changeType) || '';
-    if (changeType === 'INSERT_ROW' || changeType === 'REMOVE_ROW' || changeType === 'EDIT' || changeType === 'OTHER') {
+    if (changeType === 'FORMAT') return;
+    if (
+      changeType === 'INSERT_ROW' ||
+      changeType === 'REMOVE_ROW' ||
+      changeType === 'EDIT' ||
+      changeType === 'INSERT_COLUMN' ||
+      changeType === 'REMOVE_COLUMN' ||
+      changeType === 'OTHER'
+    ) {
       notifySipusServer_('sync', { changedSheet: changeType });
     }
   } catch (err) {
@@ -1450,9 +1645,31 @@ function onSipusSheetChange(e) {
 
 function sipusScheduledSync() {
   try {
+    if (!isAutoSyncOnChangeEnabled_()) return;
     notifySipusServer_('sync', { changedSheet: 'SCHEDULED' });
   } catch (err) {
     Logger.log('SIPUS scheduled sync error: ' + err);
+  }
+}
+
+function toggleSipusAutoSync() {
+  var props = PropertiesService.getScriptProperties();
+  var nextVal = isAutoSyncOnChangeEnabled_() ? '0' : '1';
+  props.setProperty('SIPUS_AUTO_SYNC_ON_CHANGE', nextVal);
+  if (nextVal === '1') {
+    ensureSipusAutoTriggers_(false);
+  }
+  onOpen();
+  try {
+    SpreadsheetApp.getUi().alert(
+      'Status Auto-Sync Diperbarui',
+      nextVal === '1'
+        ? 'Auto-Sync saat ada perubahan sekarang AKTIF.'
+        : 'Auto-Sync saat ada perubahan dijeda sementara.',
+      SpreadsheetApp.getUi().ButtonSet.OK
+    );
+  } catch (_e) {
+    // Abaikan di luar konteks UI
   }
 }
 
@@ -1498,7 +1715,7 @@ function configureSipusServerUrl() {
   var cur = getSipusConfig_().appUrl;
   var resp = ui.prompt(
     'Atur URL Server SIPUS',
-    'Masukkan alamat website SIPUS (contoh: https://perpustakaan-sekolah.run.app):\\nSaat ini: ' + (cur || '(belum diatur)'),
+    'Masukkan alamat website SIPUS (contoh: https://katalogbuku.vercel.app):\\nSaat ini: ' + (cur || '(belum diatur)'),
     ui.ButtonSet.OK_CANCEL
   );
   if (resp.getSelectedButton() !== ui.Button.OK) return;
@@ -1511,27 +1728,75 @@ function configureSipusServerUrl() {
   ui.alert('Tersimpan', 'URL server SIPUS disimpan: ' + val, ui.ButtonSet.OK);
 }
 
-function installSipusAutoTriggers() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var triggers = ScriptApp.getProjectTriggers();
-  for (var i = 0; i < triggers.length; i++) {
-    var fn = triggers[i].getHandlerFunction();
-    if (fn === 'onSipusSheetEdit' || fn === 'onSipusSheetChange' || fn === 'sipusScheduledSync') {
-      ScriptApp.deleteTrigger(triggers[i]);
-    }
-  }
-  ScriptApp.newTrigger('onSipusSheetEdit').forSpreadsheet(ss).onEdit().create();
-  ScriptApp.newTrigger('onSipusSheetChange').forSpreadsheet(ss).onChange().create();
-  ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(5).create();
-
+function testSipusConnection() {
+  var ui = SpreadsheetApp.getUi();
   try {
-    SpreadsheetApp.getUi().alert(
-      'Trigger Auto-Sync Aktif',
-      'Trigger Edit, Perubahan Baris, dan Jadwal Berkala (5 menit) telah terpasang. Setiap perubahan akan langsung tersinkronisasi 2 arah dengan SIPUS.',
-      SpreadsheetApp.getUi().ButtonSet.OK
-    );
+    var res = notifySipusServer_('ping', { changedSheet: 'TEST_PING' });
+    if (res.skipped) {
+      ui.alert('Uji Koneksi SIPUS', res.reason, ui.ButtonSet.OK);
+      return;
+    }
+    ui.alert('Koneksi Berhasil', 'Spreadsheet terhubung aktif ke server SIPUS (' + getSipusConfig_().appUrl + ').', ui.ButtonSet.OK);
+  } catch (err) {
+    ui.alert('Uji Koneksi Gagal', String(err && err.message ? err.message : err), ui.ButtonSet.OK);
+  }
+}
+
+function ensureSipusAutoTriggers_(forceRecreate) {
+  try {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var triggers = ScriptApp.getProjectTriggers();
+    var hasEdit = false;
+    var hasChange = false;
+    var hasTime = false;
+
+    for (var i = 0; i < triggers.length; i++) {
+      var fn = triggers[i].getHandlerFunction();
+      if (fn === 'onSipusSheetEdit' || fn === 'onSipusSheetChange' || fn === 'sipusScheduledSync') {
+        if (forceRecreate) {
+          ScriptApp.deleteTrigger(triggers[i]);
+        } else {
+          if (fn === 'onSipusSheetEdit') hasEdit = true;
+          if (fn === 'onSipusSheetChange') hasChange = true;
+          if (fn === 'sipusScheduledSync') hasTime = true;
+        }
+      }
+    }
+
+    if (forceRecreate || !hasEdit) {
+      ScriptApp.newTrigger('onSipusSheetEdit').forSpreadsheet(ss).onEdit().create();
+    }
+    if (forceRecreate || !hasChange) {
+      ScriptApp.newTrigger('onSipusSheetChange').forSpreadsheet(ss).onChange().create();
+    }
+    if (forceRecreate || !hasTime) {
+      ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(5).create();
+    }
+    PropertiesService.getScriptProperties().setProperty('SIPUS_TRIGGERS_INSTALLED', '1');
+    return { installed: true, error: '' };
+  } catch (err) {
+    return {
+      installed: false,
+      error: String(err && err.message ? err.message : err)
+    };
+  }
+}
+
+function installSipusAutoTriggers() {
+  var res = ensureSipusAutoTriggers_(true);
+  try {
+    var ui = SpreadsheetApp.getUi();
+    if (res.installed) {
+      ui.alert(
+        'Trigger Auto-Sync Aktif',
+        'Trigger Edit, Perubahan Baris, dan Jadwal Berkala (5 menit) telah terpasang. Setiap perubahan akan langsung tersinkronisasi 2 arah dengan SIPUS.',
+        ui.ButtonSet.OK
+      );
+    } else {
+      ui.alert('Gagal Memasang Trigger', res.error || 'Izin Apps Script belum diberikan.', ui.ButtonSet.OK);
+    }
   } catch (_e) {
-    Logger.log('SIPUS triggers installed');
+    Logger.log('SIPUS triggers installed: ' + res.installed + ' ' + res.error);
   }
 }`;
 }
@@ -1596,11 +1861,14 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
 
   const connected = mode !== 'none';
   const requiresGoogleLogin = mode === 'oauth';
-  const autoSync = getSettingValue(db, 'google_sheets_auto_sync') === '1';
+  const autoSyncSetting = getSettingValue(db, 'google_sheets_auto_sync');
+  const autoSync = connected ? autoSyncSetting !== '0' : false;
   const lastSyncAt = getSettingValue(db, 'google_sheets_last_sync_at');
   const lastError = getSettingValue(db, 'google_sheets_last_error');
   const pullSeq = Number(getSettingValue(db, 'google_sheets_pull_seq') || 0);
   const dirty = connected && hasPendingLocalChanges(db);
+  const triggersInstalled =
+    mode === 'apps_script' ? getSettingValue(db, 'google_apps_script_triggers_ok') === '1' : false;
 
   return {
     connected,
@@ -1612,6 +1880,7 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
     spreadsheetUrl,
     spreadsheetTitle,
     autoSync,
+    triggersInstalled,
     lastSyncAt,
     lastError,
     pullSeq,
@@ -1680,6 +1949,34 @@ function computeNormalizedSheetHashFromValueRanges(
   return crypto.createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
 }
 
+function getNonLoopbackPublicAppUrl(db: DatabaseSync): string {
+  const storedPublicUrl = getSettingValue(db, 'sipus_public_app_url');
+  const onVercel = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
+  const storedIsOldCloudRunOnVercel = onVercel && storedPublicUrl.includes('.run.app');
+  const candidates = [
+    ...(storedIsOldCloudRunOnVercel ? [] : [storedPublicUrl]),
+    process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}` : '',
+    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '',
+    String(process.env.APP_URL || '').trim(),
+    ...(storedIsOldCloudRunOnVercel ? [storedPublicUrl] : []),
+  ];
+  for (const raw of candidates) {
+    if (!raw) continue;
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1' || host === '[::1]') {
+        continue;
+      }
+      return parsed.origin.replace(/\/+$/, '');
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return '';
+}
+
 async function pushTargetUnlocked(
   db: DatabaseSync,
   target: SyncTarget
@@ -1688,7 +1985,7 @@ async function pushTargetUnlocked(
 
   try {
     if (target.mode === 'apps_script') {
-      const appUrl = getSettingValue(db, 'sipus_public_app_url');
+      const appUrl = getNonLoopbackPublicAppUrl(db);
       const res = await appsScriptFetch(target.url, {
         action: 'push',
         schemaVersion: '2026.12',
@@ -1699,6 +1996,9 @@ async function pushTargetUnlocked(
       if (res.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(res.spreadsheetId), 'sheets-sync');
       if (res.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(res.spreadsheetUrl), 'sheets-sync');
       if (res.title) setSettingValue(db, 'google_spreadsheet_title', String(res.title), 'sheets-sync');
+      if (typeof res.triggersInstalled === 'boolean') {
+        setSettingValue(db, 'google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0', 'sheets-sync');
+      }
     } else {
       const lastVerified = verifiedTabsCache.get(target.spreadsheetId) || 0;
       if (Date.now() - lastVerified > 10 * 60_000) {
@@ -1810,7 +2110,7 @@ function mapRowsToObjects(values: unknown[][] | undefined, expectedHeaders: stri
 async function fetchSheetBatchValues(db: DatabaseSync, target: SyncTarget): Promise<any> {
   let batchRes: any;
   if (target.mode === 'apps_script') {
-    const appUrl = getSettingValue(db, 'sipus_public_app_url');
+    const appUrl = getNonLoopbackPublicAppUrl(db);
     batchRes = await appsScriptFetch(target.url, {
       action: 'pull',
       token: target.token,
@@ -1820,6 +2120,9 @@ async function fetchSheetBatchValues(db: DatabaseSync, target: SyncTarget): Prom
     if (batchRes.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(batchRes.spreadsheetId), 'sheets-sync');
     if (batchRes.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(batchRes.spreadsheetUrl), 'sheets-sync');
     if (batchRes.title) setSettingValue(db, 'google_spreadsheet_title', String(batchRes.title), 'sheets-sync');
+    if (typeof batchRes.triggersInstalled === 'boolean') {
+      setSettingValue(db, 'google_apps_script_triggers_ok', batchRes.triggersInstalled ? '1' : '0', 'sheets-sync');
+    }
   } else {
     const rangesParam = SIPUS_SHEET_TABS.map((t) => `ranges=${encodeURIComponent(`${t}!A:Z`)}`).join('&');
     batchRes = await sheetsFetch(
@@ -3807,6 +4110,7 @@ export async function connectAppsScriptBridge(
   spreadsheetUrl: string;
   title: string;
   syncedAt: string;
+  triggersInstalled: boolean;
   syncResult: Record<string, unknown>;
 }> {
   const url = parseAppsScriptUrl(rawUrl);
@@ -3816,20 +4120,33 @@ export async function connectAppsScriptBridge(
   }
   const cleanAppUrl = String(appUrl || '').trim().replace(/\/+$/, '');
   if (cleanAppUrl && /^https?:\/\//i.test(cleanAppUrl)) {
-    setSettingValue(db, 'sipus_public_app_url', cleanAppUrl, actorUsername);
+    const nonLoopbackCheck = (() => {
+      try {
+        const h = new URL(cleanAppUrl).hostname.toLowerCase();
+        return h !== 'localhost' && h !== '127.0.0.1' && h !== '0.0.0.0' && h !== '::1' && h !== '[::1]';
+      } catch {
+        return false;
+      }
+    })();
+    if (nonLoopbackCheck || !getSettingValue(db, 'sipus_public_app_url')) {
+      setSettingValue(db, 'sipus_public_app_url', cleanAppUrl, actorUsername);
+    }
   }
+  const resolvedAppUrl = getNonLoopbackPublicAppUrl(db) || (cleanAppUrl && /^https?:\/\//i.test(cleanAppUrl) ? cleanAppUrl : '');
 
-  // Test connection and read spreadsheet metadata without requiring Gmail login
+  // Test connection, read spreadsheet metadata, and auto-install/verify triggers on change
   const probe = await appsScriptFetch(url, {
     action: 'pull',
     token,
-    ...(cleanAppUrl && /^https?:\/\//i.test(cleanAppUrl) ? { appUrl: cleanAppUrl } : {}),
+    ensureTriggers: true,
+    ...(resolvedAppUrl ? { appUrl: resolvedAppUrl } : {}),
     tabs: [...SIPUS_SHEET_TABS],
   });
 
   const spreadsheetId = String(probe.spreadsheetId || '');
   const spreadsheetUrl = String(probe.spreadsheetUrl || (spreadsheetId ? `https://docs.google.com/spreadsheets/d/${spreadsheetId}/edit` : ''));
   const title = String(probe.title || 'Spreadsheet SIPUS');
+  const triggersInstalled = Boolean(probe.triggersInstalled);
 
   setSettingValue(db, 'sheets_sync_mode', 'apps_script', actorUsername);
   setSettingValue(db, 'google_apps_script_url', url, actorUsername);
@@ -3837,6 +4154,7 @@ export async function connectAppsScriptBridge(
   setSettingValue(db, 'google_spreadsheet_url', spreadsheetUrl, actorUsername);
   setSettingValue(db, 'google_spreadsheet_title', title, actorUsername);
   setSettingValue(db, 'google_sheets_auto_sync', '1', actorUsername);
+  setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
   setSettingValue(db, 'google_sheets_last_error', '', actorUsername);
 
   const target: SyncTarget = {
@@ -3869,8 +4187,55 @@ export async function connectAppsScriptBridge(
     spreadsheetUrl,
     title,
     syncedAt,
+    triggersInstalled,
     syncResult: syncResult!,
   };
+}
+
+export async function installAppsScriptAutoTriggersRemote(
+  db: DatabaseSync,
+  actorUsername: string
+): Promise<{ triggersInstalled: boolean; autoSyncOnChange: boolean; triggerError: string }> {
+  const target = await resolveSyncTarget(db);
+  if (!target || target.mode !== 'apps_script') {
+    throw new Error('Koneksi Google Apps Script belum aktif.');
+  }
+  const appUrl = getNonLoopbackPublicAppUrl(db);
+  const res = await appsScriptFetch(target.url, {
+    action: 'install_triggers',
+    token: target.token,
+    ...(appUrl ? { appUrl } : {}),
+  });
+  const triggersInstalled = Boolean(res.triggersInstalled);
+  setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
+  return {
+    triggersInstalled,
+    autoSyncOnChange: res.autoSyncOnChange !== false,
+    triggerError: String(res.triggerError || ''),
+  };
+}
+
+export async function setAppsScriptAutoSyncRemote(
+  db: DatabaseSync,
+  enabled: boolean,
+  actorUsername: string
+): Promise<void> {
+  const target = await resolveSyncTarget(db);
+  if (!target || target.mode !== 'apps_script') return;
+  const appUrl = getNonLoopbackPublicAppUrl(db);
+  try {
+    const res = await appsScriptFetch(target.url, {
+      action: 'set_auto_sync',
+      enabled,
+      token: target.token,
+      ...(appUrl ? { appUrl } : {}),
+    });
+    if (typeof res.triggersInstalled === 'boolean') {
+      setSettingValue(db, 'google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0', actorUsername);
+    }
+  } catch {
+    // Best-effort sync of flag to GAS; database setting already updated
+  }
 }
 
 export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 1500) {

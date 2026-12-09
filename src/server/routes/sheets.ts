@@ -9,12 +9,14 @@ import {
   generateAppsScriptCode,
   getOrCreateAppsScriptSyncToken,
   getSheetsIntegrationStatus,
+  installAppsScriptAutoTriggersRemote,
   parseSpreadsheetId,
   pullSheetsToDatabase,
   pullSheetsToDatabaseAuto,
   pushDatabaseToSheets,
   pushDatabaseToSheetsAuto,
   resolveSyncTarget,
+  setAppsScriptAutoSyncRemote,
   syncAutoWithSheetsAuto,
 } from '../sheetsSync.ts';
 import {
@@ -54,6 +56,15 @@ function resolvePublicAppUrl(req: express.Request, preferredUrl?: string): strin
 
   const envUrl = sanitizeAppOrigin(process.env.APP_URL);
   if (envUrl) candidates.push(envUrl);
+
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    const prodUrl = sanitizeAppOrigin(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`);
+    if (prodUrl) candidates.push(prodUrl);
+  }
+  if (process.env.VERCEL_URL) {
+    const vercelUrl = sanitizeAppOrigin(`https://${process.env.VERCEL_URL}`);
+    if (vercelUrl) candidates.push(vercelUrl);
+  }
 
   const host = req.get('x-forwarded-host') || req.get('host') || '';
   const proto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
@@ -198,6 +209,15 @@ export function createSheetsRouter(db: DatabaseSync) {
     }
 
     const rawAction = String(req.body?.action || 'sync').trim().toLowerCase();
+    if (rawAction === 'ping' || rawAction === 'status') {
+      return res.json({
+        ok: true,
+        action: 'ping',
+        spreadsheetId: status.spreadsheetId,
+        autoSync: status.autoSync,
+        pullSeq: status.pullSeq,
+      });
+    }
     const action: 'push' | 'pull' | 'sync' =
       rawAction === 'push' ? 'push' : rawAction === 'pull' ? 'pull' : 'sync';
     const changedSheet = cleanStr(req.body?.changedSheet, 80);
@@ -237,6 +257,20 @@ export function createSheetsRouter(db: DatabaseSync) {
       return handleSyncError(res, err, 'Webhook sinkronisasi Google Apps Script gagal.');
     }
   });
+
+  router.post(
+    '/sheets/install-triggers',
+    requireAuth,
+    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const result = await installAppsScriptAutoTriggersRemote(db, req.user!.username);
+        res.json(result);
+      } catch (err) {
+        handleSyncError(res, err, 'Gagal memasang trigger auto-sync di Apps Script.');
+      }
+    }
+  );
 
   router.post(
     '/sheets/create',
@@ -349,9 +383,13 @@ export function createSheetsRouter(db: DatabaseSync) {
     '/sheets/auto-sync',
     requireAuth,
     requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const enabled = Boolean(req.body?.enabled);
       upsertSetting(db, 'google_sheets_auto_sync', enabled ? '1' : '0', req.user!.username);
+      await Promise.race([
+        setAppsScriptAutoSyncRemote(db, enabled, req.user!.username),
+        new Promise((resolve) => setTimeout(resolve, 2000)),
+      ]);
       writeAuditLog(db, {
         userId: req.user!.id,
         username: req.user!.username,
@@ -361,7 +399,7 @@ export function createSheetsRouter(db: DatabaseSync) {
         detail: { enabled },
         ipAddress: getClientIp(req),
       });
-      res.json({ autoSync: enabled });
+      res.json({ autoSync: enabled, triggersInstalled: getSheetsIntegrationStatus(db).triggersInstalled });
     }
   );
 
@@ -377,6 +415,7 @@ export function createSheetsRouter(db: DatabaseSync) {
       upsertSetting(db, 'google_spreadsheet_url', '', req.user!.username);
       upsertSetting(db, 'google_spreadsheet_title', '', req.user!.username);
       upsertSetting(db, 'google_sheets_auto_sync', '0', req.user!.username);
+      upsertSetting(db, 'google_apps_script_triggers_ok', '0', req.user!.username);
       upsertSetting(db, 'google_sheets_last_hash', '', req.user!.username);
       upsertSetting(db, 'google_sheets_last_pull_hash', '', req.user!.username);
       upsertSetting(db, 'google_sheets_dirty', '0', req.user!.username);

@@ -174,7 +174,7 @@ export function createAuthRouter(db: DatabaseSync) {
 
   router.post('/auth/logout', (req: AuthenticatedRequest, res) => {
     if (req.sessionTokenHash) {
-      revokeSession(db, req.sessionTokenHash);
+      revokeSession(db, req.sessionTokenHash, req.user?.id);
     }
     if (req.user) {
       writeAuditLog(db, {

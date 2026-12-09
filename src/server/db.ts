@@ -1,12 +1,39 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+
+export function isServerlessRuntime(): boolean {
+  return Boolean(
+    process.env.VERCEL ||
+      process.env.VERCEL_ENV ||
+      process.env.AWS_LAMBDA_FUNCTION_NAME ||
+      process.env.LAMBDA_TASK_ROOT
+  );
+}
+
+function isDirectoryWritable(dirPath: string): boolean {
+  try {
+    if (!fs.existsSync(dirPath)) {
+      fs.mkdirSync(dirPath, { recursive: true });
+    }
+    fs.accessSync(dirPath, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export function resolveDbPath(customPath?: string): string {
   if (customPath) return customPath;
   const envPath = process.env.SIPUS_DB_PATH?.trim();
   if (envPath) return path.resolve(process.cwd(), envPath);
-  return path.resolve(process.cwd(), 'data', 'sipus.sqlite');
+  const localDataDir = path.resolve(process.cwd(), 'data');
+  if (isServerlessRuntime() || !isDirectoryWritable(localDataDir)) {
+    return path.join(os.tmpdir(), 'sipus-data', 'sipus.sqlite');
+  }
+  return path.join(localDataDir, 'sipus.sqlite');
 }
 
 function isSqliteIntegrityOk(db: DatabaseSync): boolean {
@@ -284,6 +311,16 @@ export function createDatabase(customPath?: string): DatabaseSync {
     const dir = path.dirname(dbPath);
     if (!fs.existsSync(dir)) {
       fs.mkdirSync(dir, { recursive: true });
+    }
+    const bundledDbPath = path.resolve(process.cwd(), 'data', 'sipus.sqlite');
+    if (
+      !customPath &&
+      !process.env.SIPUS_DB_PATH?.trim() &&
+      path.resolve(dbPath) !== path.resolve(bundledDbPath) &&
+      !fs.existsSync(dbPath) &&
+      fs.existsSync(bundledDbPath)
+    ) {
+      fs.copyFileSync(bundledDbPath, dbPath);
     }
   }
   const db = openAndRecoverDatabase(dbPath);
@@ -933,6 +970,55 @@ function seedDefaultConfiguration(db: DatabaseSync): void {
   db.prepare(
     "INSERT OR IGNORE INTO library_settings (key, value, updated_by) VALUES ('finance_opening_balance', '0', 'system-init')"
   ).run();
+  db.prepare(
+    "INSERT OR IGNORE INTO library_settings (key, value, updated_by) VALUES ('google_sheets_auto_sync', '1', 'system-init')"
+  ).run();
+
+  const existingSessionSecret = db
+    .prepare("SELECT value FROM library_settings WHERE key = 'sipus_session_secret'")
+    .get() as { value: string } | undefined;
+  if (!existingSessionSecret?.value) {
+    const secretVal = crypto.randomBytes(32).toString('hex');
+    db.prepare(
+      `INSERT INTO library_settings (key, value, updated_by)
+       VALUES ('sipus_session_secret', ?, 'system-init')
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'system-init'
+       WHERE library_settings.value = ''`
+    ).run(secretVal);
+  }
+
+  const envGasUrl = process.env.SIPUS_GAS_URL?.trim();
+  if (envGasUrl && /^https:\/\/script\.google\.com\/.*\/exec$/i.test(envGasUrl)) {
+    const curGas = db.prepare("SELECT value FROM library_settings WHERE key = 'google_apps_script_url'").get() as
+      | { value: string }
+      | undefined;
+    if (!curGas?.value) {
+      db.prepare(
+        `INSERT INTO library_settings (key, value, updated_by) VALUES ('google_apps_script_url', ?, 'env-config')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'env-config'`
+      ).run(envGasUrl);
+      db.prepare(
+        `INSERT INTO library_settings (key, value, updated_by) VALUES ('sheets_sync_mode', 'apps_script', 'env-config')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'env-config'`
+      ).run();
+      db.prepare(
+        `INSERT INTO library_settings (key, value, updated_by) VALUES ('google_sheets_auto_sync', '1', 'env-config')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'env-config'`
+      ).run();
+    }
+  }
+  const envGasToken = process.env.SIPUS_GAS_TOKEN?.trim();
+  if (envGasToken) {
+    const curGasToken = db.prepare("SELECT value FROM library_settings WHERE key = 'google_apps_script_token'").get() as
+      | { value: string }
+      | undefined;
+    if (!curGasToken?.value) {
+      db.prepare(
+        `INSERT INTO library_settings (key, value, updated_by) VALUES ('google_apps_script_token', ?, 'env-config')
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = 'env-config'`
+      ).run(envGasToken);
+    }
+  }
 
   const ayCount = (db.prepare('SELECT COUNT(*) as cnt FROM academic_years').get() as { cnt: number }).cnt;
   if (ayCount === 0) {

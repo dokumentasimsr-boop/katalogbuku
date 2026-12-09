@@ -54,6 +54,7 @@ function SipusRoot() {
   });
   const [syncingSheets, setSyncingSheets] = useState(false);
   const syncInFlightRef = useRef(false);
+  const pendingSyncRef = useRef(false);
   const mutationTimerRef = useRef<number | null>(null);
   const lastPullSeqRef = useRef<number | null>(null);
 
@@ -118,7 +119,10 @@ function SipusRoot() {
       if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
       if (!sheetsStatus.connected) return;
       if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
-      if (syncInFlightRef.current) return;
+      if (syncInFlightRef.current) {
+        if (!manual) pendingSyncRef.current = true;
+        return;
+      }
 
       syncInFlightRef.current = true;
       if (manual) setSyncingSheets(true);
@@ -167,6 +171,12 @@ function SipusRoot() {
       } finally {
         syncInFlightRef.current = false;
         if (manual) setSyncingSheets(false);
+        if (pendingSyncRef.current) {
+          pendingSyncRef.current = false;
+          window.setTimeout(() => {
+            void runAutoTwoWaySync(false);
+          }, 50);
+        }
       }
     },
     [
@@ -196,7 +206,7 @@ function SipusRoot() {
       if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
       mutationTimerRef.current = window.setTimeout(() => {
         void runAutoTwoWaySync(false);
-      }, 700);
+      }, 200);
     };
 
     window.addEventListener('sipus:mutation-completed', onMutationCompleted);

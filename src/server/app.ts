@@ -46,22 +46,47 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
   let lastRecordedPublicAppUrl = '';
   app.use('/api', (req, res, next) => {
     const envUrl = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL
+      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL.trim()}`
+      : '';
+    const vercelUrl = process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL.trim()}` : '';
     const fwdHost = req.get('x-forwarded-host') || req.get('host') || '';
     const fwdProto = String(req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
-    const candidateOrigin = envUrl || (fwdHost ? `${fwdProto}://${fwdHost}` : '');
-    if (candidateOrigin && /^https?:\/\//i.test(candidateOrigin)) {
+    const reqOrigin = fwdHost ? `${fwdProto}://${fwdHost}` : '';
+
+    const isHostLoopback = (candidate: string): boolean => {
+      try {
+        const h = new URL(candidate).hostname.toLowerCase();
+        return h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === '::1' || h === '[::1]';
+      } catch {
+        return true;
+      }
+    };
+
+    const reqOriginValid = Boolean(reqOrigin && /^https?:\/\//i.test(reqOrigin) && !isHostLoopback(reqOrigin));
+    const candidateOrigin = reqOriginValid ? reqOrigin : vercelProd || vercelUrl || envUrl;
+    if (candidateOrigin && /^https?:\/\//i.test(candidateOrigin) && !isHostLoopback(candidateOrigin)) {
       try {
         const parsed = new URL(candidateOrigin);
-        const hostLower = parsed.hostname.toLowerCase();
-        const isLoopback = hostLower === 'localhost' || hostLower === '127.0.0.1' || hostLower === '::1' || hostLower === '[::1]';
-        if (!isLoopback && parsed.origin !== lastRecordedPublicAppUrl) {
+        if (parsed.origin !== lastRecordedPublicAppUrl) {
           lastRecordedPublicAppUrl = parsed.origin;
-          db.prepare(
-            `INSERT INTO library_settings (key, value, updated_at, updated_by)
-             VALUES ('sipus_public_app_url', ?, datetime('now'), 'auto-origin')
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = excluded.updated_by
-             WHERE library_settings.value != excluded.value`
-          ).run(parsed.origin);
+          if (reqOriginValid) {
+            db.prepare(
+              `INSERT INTO library_settings (key, value, updated_at, updated_by)
+               VALUES ('sipus_public_app_url', ?, datetime('now'), 'auto-origin')
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = excluded.updated_by
+               WHERE library_settings.value != excluded.value`
+            ).run(parsed.origin);
+          } else {
+            db.prepare(
+              `INSERT INTO library_settings (key, value, updated_at, updated_by)
+               VALUES ('sipus_public_app_url', ?, datetime('now'), 'auto-origin')
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = excluded.updated_by
+               WHERE trim(COALESCE(library_settings.value, '')) = ''
+                  OR library_settings.value LIKE 'http://localhost%'
+                  OR library_settings.value LIKE 'http://127.0.0.1%'`
+            ).run(parsed.origin);
+          }
         }
       } catch {
         // Ignore invalid origin
@@ -93,9 +118,15 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
           if (!st.autoSync) return;
           if (st.requiresGoogleLogin && !googleToken) return;
 
-          syncAutoWithSheetsAuto(db, 'auto-mutation', googleToken || undefined).catch((err) => {
+          const syncPromise = syncAutoWithSheetsAuto(db, 'auto-mutation', googleToken || undefined).catch((err) => {
             console.error('Auto-sync Google Sheets gagal:', err instanceof Error ? err.message : err);
           });
+          const requestContext = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[
+            Symbol.for('@vercel/request-context')
+          ]?.get?.();
+          if (typeof requestContext?.waitUntil === 'function') {
+            requestContext.waitUntil(syncPromise);
+          }
         } catch (err) {
           console.error('Auto-push check gagal:', err);
         }
