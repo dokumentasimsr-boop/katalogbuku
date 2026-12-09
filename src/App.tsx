@@ -1,0 +1,382 @@
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { apiRequest, setInMemoryAuthToken } from './client/api.ts';
+import {
+  getGoogleAccessToken,
+  initGoogleAuth,
+  signInWithGoogleSheets,
+  subscribeGoogleAuth,
+} from './client/googleAuth.ts';
+import { ROLE_PERMISSIONS, type AuthUser } from './shared/types.ts';
+import { ToastProvider, useToast } from './client/components/ToastContext.tsx';
+import { Layout, type NavKey } from './client/components/Layout.tsx';
+import type { SheetsStatusData } from './client/components/SheetsSyncPanel.tsx';
+import { OpacPage } from './client/pages/OpacPage.tsx';
+import { AuthPage } from './client/pages/AuthPage.tsx';
+import { DashboardPage } from './client/pages/DashboardPage.tsx';
+import { CatalogPage } from './client/pages/CatalogPage.tsx';
+import { LabelCatalogPrintPage } from './client/pages/LabelCatalogPrintPage.tsx';
+import { MembersPage } from './client/pages/MembersPage.tsx';
+import { CirculationPage } from './client/pages/CirculationPage.tsx';
+import { VisitsPage } from './client/pages/VisitsPage.tsx';
+import { InventoryPage } from './client/pages/InventoryPage.tsx';
+import { LiteracyPage } from './client/pages/LiteracyPage.tsx';
+import { StockOpnamePage } from './client/pages/StockOpnamePage.tsx';
+import { AdminDocsPage } from './client/pages/AdminDocsPage.tsx';
+import { ReportsPage } from './client/pages/ReportsPage.tsx';
+import { MasterDataPage } from './client/pages/MasterDataPage.tsx';
+import { SettingsPage } from './client/pages/SettingsPage.tsx';
+import { GuidePage } from './client/pages/GuidePage.tsx';
+
+function SipusRoot() {
+  const { showToast } = useToast();
+  const [loading, setLoading] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [viewMode, setViewMode] = useState<'opac' | 'auth' | 'app'>('opac');
+  const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
+  const [pendingOpacBookId, setPendingOpacBookId] = useState<number | null>(null);
+  const [libraryName, setLibraryName] = useState('Perpustakaan SMP IT Al Bashiroh Turen');
+  const [logoUrl, setLogoUrl] = useState('');
+
+  const [googleHasToken, setGoogleHasToken] = useState(false);
+  const [sheetsStatus, setSheetsStatus] = useState<SheetsStatusData>({
+    connected: false,
+    mode: 'none',
+    requiresGoogleLogin: false,
+    spreadsheetId: '',
+    spreadsheetUrl: '',
+    spreadsheetTitle: '',
+    autoSync: false,
+    lastSyncAt: '',
+    pullSeq: 0,
+    dirty: false,
+    lastError: '',
+  });
+  const [syncingSheets, setSyncingSheets] = useState(false);
+  const syncInFlightRef = useRef(false);
+  const mutationTimerRef = useRef<number | null>(null);
+  const lastPullSeqRef = useRef<number | null>(null);
+
+  const refreshProfileBranding = useCallback(() => {
+    apiRequest<{ profile: { nama_perpustakaan: string; logo_data_url: string } }>('/opac/profile')
+      .then((res) => {
+        if (res.profile?.nama_perpustakaan) setLibraryName(res.profile.nama_perpustakaan);
+        setLogoUrl(res.profile?.logo_data_url || '');
+      })
+      .catch(() => {});
+  }, []);
+
+  const refreshSheetsStatus = useCallback(() => {
+    apiRequest<SheetsStatusData>('/sheets/status')
+      .then((res) => {
+        setSheetsStatus(res);
+        const seq = Number(res.pullSeq || 0);
+        if (lastPullSeqRef.current === null) {
+          lastPullSeqRef.current = seq;
+        } else if (seq > lastPullSeqRef.current) {
+          lastPullSeqRef.current = seq;
+          refreshProfileBranding();
+          window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { fromBackgroundPull: true, pullSeq: seq } }));
+        }
+      })
+      .catch(() => {});
+  }, [refreshProfileBranding]);
+
+  useEffect(() => {
+    initGoogleAuth();
+    const unsub = subscribeGoogleAuth((st) => setGoogleHasToken(st.hasToken));
+    refreshProfileBranding();
+
+    apiRequest<{ needsSetup: boolean; user: AuthUser | null }>('/auth/status')
+      .then((res) => {
+        setNeedsSetup(res.needsSetup);
+        if (res.user) {
+          setUser(res.user);
+          setViewMode('app');
+        } else if (res.needsSetup) {
+          setViewMode('auth');
+        } else {
+          setViewMode('opac');
+        }
+      })
+      .catch(() => setViewMode('opac'))
+      .finally(() => setLoading(false));
+
+    return () => unsub();
+  }, [refreshProfileBranding]);
+
+  useEffect(() => {
+    if (!user) return;
+    refreshSheetsStatus();
+    const onStatusChanged = () => refreshSheetsStatus();
+    window.addEventListener('sipus:sheets-status-changed', onStatusChanged);
+    return () => window.removeEventListener('sipus:sheets-status-changed', onStatusChanged);
+  }, [user, refreshSheetsStatus]);
+
+  const runAutoTwoWaySync = useCallback(
+    async (manual = false) => {
+      if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
+      if (!sheetsStatus.connected) return;
+      if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
+      if (syncInFlightRef.current) return;
+
+      syncInFlightRef.current = true;
+      if (manual) setSyncingSheets(true);
+      try {
+        const res = await apiRequest<{
+          mode: 'push' | 'pull';
+          pushed: boolean;
+          changed: boolean;
+          updatedCount: number;
+          insertedCount: number;
+          deletedCount?: number;
+          syncedAt: string;
+          pullSeq?: number;
+        }>('/sheets/sync-auto', { method: 'POST' });
+
+        const prevPullSeq = lastPullSeqRef.current;
+        const nextPullSeq = typeof res.pullSeq === 'number' ? res.pullSeq : null;
+        const pullSeqAdvanced = nextPullSeq !== null && prevPullSeq !== null && nextPullSeq > prevPullSeq;
+        if (nextPullSeq !== null) {
+          lastPullSeqRef.current = nextPullSeq;
+        }
+        refreshSheetsStatus();
+        if (res.pushed && !res.changed && !pullSeqAdvanced) {
+          if (manual) {
+            showToast('Perubahan website terbaru otomatis terkirim ke Google Spreadsheet.');
+          }
+        } else if (res.changed || pullSeqAdvanced) {
+          refreshProfileBranding();
+          window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: res }));
+          if (res.changed) {
+            const delPart = res.deletedCount ? `, ${res.deletedCount} dihapus` : '';
+            showToast(
+              `Pembaruan otomatis dari Google Spreadsheet diterapkan (${res.updatedCount} diubah, ${res.insertedCount} baru${delPart}).`
+            );
+          } else if (manual) {
+            showToast('Pembaruan terbaru dari Google Spreadsheet telah diselaraskan.');
+          }
+        } else if (manual) {
+          showToast('Seluruh data SIPUS sudah selaras dengan Google Spreadsheet.', 'info');
+        }
+      } catch (err) {
+        refreshSheetsStatus();
+        if (manual) {
+          showToast(err instanceof Error ? err.message : 'Gagal menyinkronkan Google Sheets.', 'error');
+        }
+      } finally {
+        syncInFlightRef.current = false;
+        if (manual) setSyncingSheets(false);
+      }
+    },
+    [
+      user,
+      sheetsStatus.connected,
+      sheetsStatus.requiresGoogleLogin,
+      refreshProfileBranding,
+      refreshSheetsStatus,
+      showToast,
+    ]
+  );
+
+  const canAutoSyncNow = Boolean(
+    sheetsStatus.connected &&
+      sheetsStatus.autoSync &&
+      (!sheetsStatus.requiresGoogleLogin || googleHasToken)
+  );
+
+  // Immediately push/sync after every website mutation
+  useEffect(() => {
+    if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
+
+    const onMutationCompleted = () => {
+      refreshSheetsStatus();
+      if (!sheetsStatus.connected || !sheetsStatus.autoSync) return;
+      if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
+      if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
+      mutationTimerRef.current = window.setTimeout(() => {
+        void runAutoTwoWaySync(false);
+      }, 700);
+    };
+
+    window.addEventListener('sipus:mutation-completed', onMutationCompleted);
+    return () => {
+      window.removeEventListener('sipus:mutation-completed', onMutationCompleted);
+      if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
+    };
+  }, [
+    user,
+    sheetsStatus.connected,
+    sheetsStatus.autoSync,
+    sheetsStatus.requiresGoogleLogin,
+    refreshSheetsStatus,
+    runAutoTwoWaySync,
+  ]);
+
+  // Real-time two-way auto-sync: runs immediately when ready, every 3.5s when visible, and on window focus
+  useEffect(() => {
+    if (!user) return;
+    const isOperator = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
+
+    if (isOperator) {
+      if (!canAutoSyncNow) return;
+
+      void runAutoTwoWaySync(false);
+
+      const timer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          void runAutoTwoWaySync(false);
+        }
+      }, 1500);
+
+      const onFocusOrVisible = () => {
+        if (document.visibilityState === 'visible') {
+          void runAutoTwoWaySync(false);
+        }
+      };
+      window.addEventListener('focus', onFocusOrVisible);
+      document.addEventListener('visibilitychange', onFocusOrVisible);
+
+      return () => {
+        window.clearInterval(timer);
+        window.removeEventListener('focus', onFocusOrVisible);
+        document.removeEventListener('visibilitychange', onFocusOrVisible);
+      };
+    }
+
+    // Read-only roles (e.g. Kepala Sekolah): watch pullSeq status from server background sync
+    if (!sheetsStatus.connected || !sheetsStatus.autoSync || sheetsStatus.requiresGoogleLogin) return;
+    const statusTimer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        refreshSheetsStatus();
+      }
+    }, 2000);
+    return () => window.clearInterval(statusTimer);
+  }, [
+    user,
+    canAutoSyncNow,
+    sheetsStatus.connected,
+    sheetsStatus.autoSync,
+    sheetsStatus.requiresGoogleLogin,
+    runAutoTwoWaySync,
+    refreshSheetsStatus,
+  ]);
+
+  const handleQuickGoogleSignIn = async () => {
+    try {
+      const res = await signInWithGoogleSheets();
+      showToast(`Sesi Google ${res.email || ''} aktif — sinkronisasi otomatis berjalan.`);
+      await runAutoTwoWaySync(true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal masuk ke Google Sheets.', 'error');
+    }
+  };
+
+  const handleAuthSuccess = (loggedInUser: AuthUser) => {
+    setNeedsSetup(false);
+    setUser(loggedInUser);
+    setActiveNav('dashboard');
+    setViewMode('app');
+  };
+
+  const handleLogout = async () => {
+    try {
+      await apiRequest('/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore
+    }
+    setInMemoryAuthToken(null);
+    setUser(null);
+    setViewMode('opac');
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center text-sm text-slate-500">
+        Memuat Sistem Informasi Perpustakaan (SIPUS)...
+      </div>
+    );
+  }
+
+  if (viewMode === 'auth') {
+    return (
+      <AuthPage
+        needsSetup={needsSetup}
+        onSuccess={handleAuthSuccess}
+        onBackToOpac={() => setViewMode('opac')}
+      />
+    );
+  }
+
+  if (viewMode === 'opac' || !user) {
+    return (
+      <OpacPage
+        onRequestLogin={() => setViewMode('auth')}
+        onStaffLoginSuccess={(loggedInUser, openBookId) => {
+          setNeedsSetup(false);
+          setUser(loggedInUser);
+          setPendingOpacBookId(openBookId ?? null);
+          setActiveNav('opac');
+          setViewMode('app');
+        }}
+      />
+    );
+  }
+
+  const canSyncSheets = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
+
+  return (
+    <Layout
+      user={user}
+      libraryName={libraryName}
+      logoUrl={logoUrl}
+      activeNav={activeNav}
+      onSelectNav={setActiveNav}
+      onLogout={handleLogout}
+      sheetsConnected={canSyncSheets && sheetsStatus.connected}
+      sheetsAutoSync={sheetsStatus.autoSync}
+      sheetsRequiresGoogleLogin={Boolean(sheetsStatus.requiresGoogleLogin)}
+      sheetsDirty={Boolean(sheetsStatus.dirty)}
+      sheetsTitle={sheetsStatus.spreadsheetTitle}
+      sheetsLastError={sheetsStatus.lastError || ''}
+      googleHasToken={googleHasToken}
+      syncingSheets={syncingSheets}
+      onQuickGoogleSignIn={handleQuickGoogleSignIn}
+      onQuickPullSync={() => void runAutoTwoWaySync(true)}
+      onOpenSheetsSettings={() => setActiveNav('settings')}
+    >
+      {activeNav === 'dashboard' && <DashboardPage user={user} onNavigate={setActiveNav} />}
+      {activeNav === 'catalog' && <CatalogPage user={user} />}
+      {activeNav === 'printLabelsCatalog' && <LabelCatalogPrintPage />}
+      {activeNav === 'members' && <MembersPage user={user} />}
+      {activeNav === 'circulation' && <CirculationPage />}
+      {activeNav === 'visits' && <VisitsPage />}
+      {activeNav === 'inventory' && <InventoryPage />}
+      {activeNav === 'literacy' && <LiteracyPage />}
+      {activeNav === 'stockOpname' && <StockOpnamePage user={user} />}
+      {activeNav === 'adminDocs' && <AdminDocsPage user={user} />}
+      {activeNav === 'reports' && <ReportsPage user={user} />}
+      {activeNav === 'masterData' && <MasterDataPage user={user} />}
+      {activeNav === 'settings' && (
+        <SettingsPage user={user} onSettingsChanged={refreshProfileBranding} />
+      )}
+      {activeNav === 'opac' && (
+        <OpacPage
+          isEmbedded
+          user={user}
+          initialOpenBookId={pendingOpacBookId}
+          onInitialBookHandled={() => setPendingOpacBookId(null)}
+        />
+      )}
+      {activeNav === 'guide' && <GuidePage />}
+    </Layout>
+  );
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <SipusRoot />
+    </ToastProvider>
+  );
+}

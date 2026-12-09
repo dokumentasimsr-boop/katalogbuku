@@ -1,0 +1,6 @@
+{
+  "name": "SIPUS — Perpustakaan SMP IT Al Bashiroh Turen",
+  "description": "Sistem Informasi Perpustakaan Sekolah (SIPUS) terpadu dengan OPAC, Katalog Bibliografis & Eksemplar, Sirkulasi, Kunjungan, Inventaris, Literasi, Administrasi SOP/Formulir, Pelaporan, dan Audit Log.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
