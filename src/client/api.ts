@@ -74,7 +74,7 @@ export async function apiRequest<T = unknown>(
     !normalizedPath.startsWith('/api/users') &&
     normalizedPath !== '/api/reports/audit-export'
   ) {
-    window.dispatchEvent(new CustomEvent('sipus:mutation-completed'));
+    window.dispatchEvent(new CustomEvent('sipus:mutation-completed', { detail: data }));
   }
 
   return data as T;

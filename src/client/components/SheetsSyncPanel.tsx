@@ -17,8 +17,6 @@ import {
   KeyRound,
   Code2,
   Clock,
-  PauseCircle,
-  PlayCircle,
 } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import {
@@ -85,7 +83,6 @@ export function SheetsSyncPanel({
 }) {
   const { showToast } = useToast();
   const canManage = ROLE_PERMISSIONS.canManagePolicy(user.role);
-  const canOperate = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
 
   const [googleAuth, setGoogleAuth] = useState<{ hasToken: boolean; email: string | null }>({
     hasToken: false,
@@ -106,7 +103,6 @@ export function SheetsSyncPanel({
     lastError: '',
   });
   const [busy, setBusy] = useState(false);
-  const [pauseDurationChoice, setPauseDurationChoice] = useState<'5' | '10' | '15' | '20' | '30' | '60' | 'manual'>('15');
   const [remainingPauseSeconds, setRemainingPauseSeconds] = useState(0);
 
   // Primary loginless Apps Script state
@@ -311,48 +307,15 @@ export function SheetsSyncPanel({
     }
     setBusy(true);
     try {
-      const isTimed = pauseDurationChoice !== 'manual';
-      const durationMinutes = isTimed ? Number(pauseDurationChoice) : undefined;
       const res = await apiRequest<SheetsStatusData>('/sheets/auto-sync', {
         method: 'POST',
-        json: {
-          enabled: false,
-          ...(durationMinutes ? { durationMinutes, reason: 'stock_opname' } : { reason: 'manual' }),
-        },
+        json: { enabled: false, reason: 'manual' },
       });
       setStatus(res);
       notifyGlobalStatus(false);
-      showToast(
-        durationMinutes
-          ? `Sinkronisasi otomatis dijeda selama ${durationMinutes} menit (otomatis aktif kembali setelah waktu selesai).`
-          : 'Sinkronisasi otomatis dijeda secara manual.',
-        'info'
-      );
+      showToast('Sinkronisasi otomatis dijeda.', 'info');
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal mengubah status sinkronisasi.', 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleResumeAndSyncNow = async () => {
-    setBusy(true);
-    try {
-      const res = await apiRequest<SheetsStatusData & { sheetsSync?: { synced?: boolean } }>('/sheets/auto-sync', {
-        method: 'POST',
-        json: { enabled: true, syncNow: true, reason: 'stock_opname_finished' },
-      });
-      setStatus(res);
-      notifyGlobalStatus(true);
-      window.dispatchEvent(new CustomEvent('sipus:data-updated'));
-      onDataUpdated?.();
-      showToast(
-        res.sheetsSync?.synced
-          ? 'Auto-Sync aktif kembali dan seluruh data terbaru berhasil disinkronkan ke Google Spreadsheet.'
-          : 'Auto-Sync diaktifkan kembali.'
-      );
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal mengaktifkan & menyinkronkan Auto-Sync.', 'error');
     } finally {
       setBusy(false);
     }
@@ -519,8 +482,8 @@ export function SheetsSyncPanel({
                     {status.autoSync
                       ? 'AKTIF (Otomatis 24 Jam Tanpa Tombol Manual)'
                       : status.autoSyncPaused && remainingPauseSeconds > 0
-                      ? `DIJEDA SEMENTARA (${formatCountdown(remainingPauseSeconds)})`
-                      : 'DIJEDA (Manual)'}
+                      ? `DIJEDA SEMENTARA UNTUK STOCK OPNAME (${formatCountdown(remainingPauseSeconds)})`
+                      : 'NONAKTIF (Manual)'}
                   </span>
                 </span>
                 {!status.autoSync && status.autoSyncPaused && remainingPauseSeconds > 0 && (
@@ -534,7 +497,8 @@ export function SheetsSyncPanel({
               </div>
               <p className="text-slate-500">
                 Secara bawaan (default), setiap perubahan dari website maupun edit langsung di Spreadsheet otomatis
-                tersinkronisasi 2 arah. Saat melakukan Stock Opname, Anda dapat mengaktifkan jeda sementara (5–60 menit).{' '}
+                tersinkronisasi 2 arah. Jeda berdurasi (5–60 menit) hanya berlaku selama proses Stock Opname dan otomatis
+                aktif kembali setelah proses selesai.{' '}
                 {status.mode === 'apps_script' && (
                   <span className={status.triggersInstalled ? 'text-emerald-700 font-medium' : 'text-amber-700 font-medium'}>
                     Status Trigger Sheet:{' '}
@@ -545,43 +509,18 @@ export function SheetsSyncPanel({
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              {canOperate && status.autoSync && (
-                <>
-                  <select
-                    aria-label="Durasi jeda auto-sync"
-                    value={pauseDurationChoice}
-                    onChange={(e) => setPauseDurationChoice(e.target.value as any)}
-                    disabled={busy}
-                    className="px-2.5 py-2 border border-slate-300 rounded-lg bg-white text-slate-700 font-medium"
-                  >
-                    <option value="5">Jeda 5 Menit</option>
-                    <option value="10">Jeda 10 Menit</option>
-                    <option value="15">Jeda 15 Menit</option>
-                    <option value="20">Jeda 20 Menit</option>
-                    <option value="30">Jeda 30 Menit</option>
-                    <option value="60">Jeda 60 Menit</option>
-                    <option value="manual">Jeda Permanen (Manual)</option>
-                  </select>
-                  <button
-                    type="button"
-                    onClick={handleToggleAutoSync}
-                    disabled={busy}
-                    className="px-3.5 py-2 rounded-lg font-medium border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 inline-flex items-center gap-1.5 transition-colors"
-                  >
-                    <PauseCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>{pauseDurationChoice === 'manual' ? 'Jeda Auto-Sync' : `Jeda ${pauseDurationChoice} Menit`}</span>
-                  </button>
-                </>
-              )}
-              {canOperate && !status.autoSync && (
+              {canManage && (
                 <button
                   type="button"
-                  onClick={() => void handleResumeAndSyncNow()}
+                  onClick={handleToggleAutoSync}
                   disabled={busy}
-                  className="px-3.5 py-2 rounded-lg font-medium border border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800 inline-flex items-center gap-1.5 transition-colors"
+                  className={`px-3.5 py-2 rounded-lg font-medium border transition-colors ${
+                    status.autoSync
+                      ? 'border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100'
+                      : 'border-emerald-700 bg-emerald-700 text-white hover:bg-emerald-800'
+                  }`}
                 >
-                  <PlayCircle className="w-3.5 h-3.5" aria-hidden="true" />
-                  <span>Aktifkan &amp; Sinkronkan Sekarang</span>
+                  {status.autoSync ? 'Jeda Auto-Sync' : 'Aktifkan Auto-Sync'}
                 </button>
               )}
               <button

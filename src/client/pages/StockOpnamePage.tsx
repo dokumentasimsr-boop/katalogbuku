@@ -12,7 +12,6 @@ import {
   FolderOpen,
   Layers,
   PauseCircle,
-  PlayCircle,
   Plus,
   Printer,
   RefreshCw,
@@ -469,6 +468,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   }, []);
 
   const handleActivateAutoSyncPause = async (minutes: number) => {
+    if (!activeOpname || activeOpname.status === 'DISAHKAN') return;
     setPauseDurationMinutes(minutes);
     setSyncActionBusy(true);
     try {
@@ -479,39 +479,11 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       setSheetsStatus(res);
       window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: false } }));
       showToast(
-        `Jeda Auto-Sync aktif selama ${minutes} menit. Pemeriksaan tiap buku berjalan cepat dan otomatis tersinkron saat selesai atau waktu habis.`,
+        `Jeda Auto-Sync Stock Opname aktif selama ${minutes} menit. Auto-Sync dan sinkronisasi ke Spreadsheet akan aktif kembali secara otomatis setelah durasi selesai atau Berita Acara disahkan.`,
         'info'
       );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal mengaktifkan jeda Auto-Sync.', 'error');
-    } finally {
-      setSyncActionBusy(false);
-    }
-  };
-
-  const handleFinishStockOpnameAndSync = async () => {
-    setSyncActionBusy(true);
-    try {
-      const res = await apiRequest<SheetsStatusData & { sheetsSync?: { synced?: boolean; error?: string } }>(
-        '/sheets/auto-sync',
-        {
-          method: 'POST',
-          json: { enabled: true, syncNow: true, reason: 'stock_opname_finished' },
-        }
-      );
-      setSheetsStatus(res);
-      window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: true } }));
-      window.dispatchEvent(new CustomEvent('sipus:data-updated'));
-      if (res.sheetsSync?.synced) {
-        showToast('Stock Opname selesai — Auto-Sync aktif kembali dan seluruh hasil telah tersimpan di Google Spreadsheet.');
-      } else {
-        showToast(
-          res.sheetsSync?.error || 'Auto-Sync kembali aktif. Data siap disinkronkan ke Google Spreadsheet.',
-          res.sheetsSync?.error ? 'error' : 'info'
-        );
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Gagal mengaktifkan & menyinkronkan Google Spreadsheet.', 'error');
     } finally {
       setSyncActionBusy(false);
     }
@@ -695,7 +667,15 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   const handleDeleteOpname = async () => {
     if (!deleteTarget) return;
     try {
-      await apiRequest(`/stock-opnames/${deleteTarget.id}`, { method: 'DELETE' });
+      const res = await apiRequest<{ ok: boolean; sheetsStatus?: SheetsStatusData }>(
+        `/stock-opnames/${deleteTarget.id}`,
+        { method: 'DELETE' }
+      );
+      if (res.sheetsStatus) {
+        setSheetsStatus(res.sheetsStatus);
+        window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: true } }));
+      }
+      window.dispatchEvent(new CustomEvent('sipus:data-updated'));
       showToast(`Sesi ${deleteTarget.opname_code} dihapus.`);
       setDeleteTarget(null);
       await loadOpnames();
@@ -938,8 +918,8 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
           </div>
         )}
 
-        {/* Auto-Sync Timed Pause & Finish Bar during Stock Opname */}
-        {canOperate && sheetsStatus?.connected && (
+        {/* Auto-Sync Timed Pause Bar — strictly active during an in-progress Stock Opname session */}
+        {canOperate && sheetsStatus?.connected && activeOpname && activeOpname.status !== 'DISAHKAN' && (
           <div
             className={`rounded-xl border p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3 ${
               !sheetsStatus.autoSync
@@ -956,8 +936,8 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                 )}
                 <span>
                   {!sheetsStatus.autoSync
-                    ? 'Jeda Auto-Sync Google Spreadsheet Aktif'
-                    : 'Sinkronisasi Otomatis Google Spreadsheet Aktif'}
+                    ? 'Jeda Auto-Sync Stock Opname Aktif'
+                    : 'Auto-Sync Google Spreadsheet Aktif'}
                 </span>
                 {!sheetsStatus.autoSync && remainingPauseSeconds > 0 && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-amber-300 text-amber-900 font-mono text-[11px] tabular-nums">
@@ -967,14 +947,14 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                 )}
                 {sheetsStatus.dirty && (
                   <span className="text-[11px] font-medium text-amber-800">
-                    (Perubahan stock opname tersimpan lokal &amp; siap dikirim ke Spreadsheet)
+                    (Perubahan stock opname tersimpan lokal &amp; akan otomatis dikirim ke Spreadsheet)
                   </span>
                 )}
               </div>
               <p className="text-[11px] text-slate-600">
                 {!sheetsStatus.autoSync
-                  ? 'Scan/input pemeriksaan buku berjalan cepat di database lokal. Auto-Sync akan berjalan otomatis kembali saat durasi habis atau saat Anda menekan tombol Selesai Stock Opname & Sinkronkan.'
-                  : 'Aktifkan Jeda Auto-Sync (5–60 menit) sebelum scan massal agar pemeriksaan buku tidak tertahan sinkronisasi per item, lalu klik Selesai saat rampung.'}
+                  ? 'Selama jeda berlangsung, pemeriksaan buku berjalan cepat di database lokal. Setelah durasi selesai atau Berita Acara (F-09) disahkan, Auto-Sync langsung aktif kembali secara otomatis tanpa menekan tombol apa pun.'
+                  : 'Anda dapat mengaktifkan jeda Auto-Sync selama proses Stock Opname (5–60 menit). Auto-Sync akan otomatis aktif kembali dan menyinkronkan data begitu durasi berakhir atau Stock Opname selesai.'}
               </p>
             </div>
 
@@ -998,28 +978,6 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                   </button>
                 ))}
               </div>
-
-              {sheetsStatus.autoSync ? (
-                <button
-                  type="button"
-                  disabled={syncActionBusy}
-                  onClick={() => void handleActivateAutoSyncPause(pauseDurationMinutes)}
-                  className="px-3.5 py-2 text-xs font-medium text-amber-900 bg-amber-100 border border-amber-300 rounded-lg hover:bg-amber-200 inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  <PauseCircle className="w-3.5 h-3.5" />
-                  <span>Aktifkan Jeda ({pauseDurationMinutes} Menit)</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  disabled={syncActionBusy}
-                  onClick={() => void handleFinishStockOpnameAndSync()}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  <PlayCircle className="w-4 h-4" />
-                  <span>{syncActionBusy ? 'Menyinkronkan...' : 'Selesai Stock Opname & Sinkronkan Sekarang'}</span>
-                </button>
-              )}
             </div>
           </div>
         )}
@@ -1504,52 +1462,30 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                       </table>
                     </div>
 
-                    {/* Finish / Finalize Bar */}
-                    {(canValidate || (canOperate && sheetsStatus?.connected && !sheetsStatus.autoSync)) &&
-                      activeOpname.status !== 'DISAHKAN' && (
-                        <div className="rounded-xl bg-emerald-50/60 border border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                          {canValidate ? (
-                            <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={syncToCatalog}
-                                onChange={(e) => setSyncToCatalog(e.target.checked)}
-                                className="w-4 h-4 accent-emerald-700"
-                              />
-                              <span>
-                                Perbarui otomatis kondisi/status eksemplar di Katalog &amp; Google Sheets (Perbaikan, Rusak, Hilang) saat disahkan
-                              </span>
-                            </label>
-                          ) : (
-                            <div className="text-xs text-slate-700">
-                              Setelah seluruh eksemplar diperiksa, klik tombol di samping untuk menyelesaikan Stock Opname dan mengirim data ke Google Spreadsheet.
-                            </div>
-                          )}
-                          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto shrink-0">
-                            {canOperate && sheetsStatus?.connected && !sheetsStatus.autoSync && (
-                              <button
-                                type="button"
-                                disabled={syncActionBusy}
-                                onClick={() => void handleFinishStockOpnameAndSync()}
-                                className="px-3.5 py-2 text-xs font-medium text-emerald-900 bg-white border border-emerald-400 rounded-lg hover:bg-emerald-50 inline-flex items-center gap-1.5 whitespace-nowrap"
-                              >
-                                <PlayCircle className="w-4 h-4" />
-                                <span>Selesai &amp; Sinkronkan Sheet</span>
-                              </button>
-                            )}
-                            {canValidate && (
-                              <button
-                                type="button"
-                                onClick={() => setFinalizeConfirmOpen(true)}
-                                className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap"
-                              >
-                                <CheckCircle2 className="w-4 h-4" />
-                                <span>Sahkan Berita Acara (F-09)</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      )}
+                    {/* Finalize Bar */}
+                    {canValidate && activeOpname.status !== 'DISAHKAN' && (
+                      <div className="rounded-xl bg-emerald-50/60 border border-emerald-200 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={syncToCatalog}
+                            onChange={(e) => setSyncToCatalog(e.target.checked)}
+                            className="w-4 h-4 accent-emerald-700"
+                          />
+                          <span>
+                            Perbarui otomatis kondisi/status eksemplar di Katalog &amp; Google Sheets (Perbaikan, Rusak, Hilang) saat disahkan
+                          </span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setFinalizeConfirmOpen(true)}
+                          className="px-4 py-2 text-xs font-medium text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 inline-flex items-center gap-1.5 whitespace-nowrap self-start sm:self-auto"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>Sahkan Berita Acara (F-09)</span>
+                        </button>
+                      </div>
+                    )}
                   </div>
                 )}
 

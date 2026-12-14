@@ -333,18 +333,44 @@ async function sheetsFetch(url: string, accessToken: string, init: RequestInit =
 }
 
 function isRetryableAppsScriptFailure(status: number, message: string): boolean {
-  if (status === 429 || status === 502 || status === 503 || status === 504) {
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
     return true;
   }
   const lower = message.toLowerCase();
   return (
+    lower.includes('service spreadsheets failed') ||
+    lower.includes('service spreadsheets timed out') ||
+    lower.includes('server error occurred') ||
+    lower.includes("we're sorry") ||
+    lower.includes('try again') ||
+    lower.includes('service error') ||
+    lower.includes('internal error') ||
+    lower.includes('unavailable') ||
     lower.includes('could not obtain lock') ||
     lower.includes('service invoked too many times') ||
+    lower.includes('too many scripts') ||
+    lower.includes('exceeded maximum execution time') ||
     lower.includes('timeout') ||
     lower.includes('timed out') ||
     lower.includes('econnreset') ||
-    lower.includes('fetch failed')
+    lower.includes('etimedout') ||
+    lower.includes('eai_again') ||
+    lower.includes('socket hang up') ||
+    lower.includes('fetch failed') ||
+    lower.includes('aborted')
   );
+}
+
+function getAppsScriptRetryDelayMs(attempt: number, status: number, message: string): number {
+  const lower = message.toLowerCase();
+  const isSheetBackendContention =
+    status === 429 ||
+    lower.includes('service spreadsheets') ||
+    lower.includes('could not obtain lock') ||
+    lower.includes('service invoked too many times') ||
+    lower.includes('too many scripts') ||
+    lower.includes('server error');
+  return isSheetBackendContention ? 1100 * attempt : 400 * attempt;
 }
 
 function classifyAppsScriptHtmlError(status: number, htmlText: string): string {
@@ -373,8 +399,9 @@ async function appsScriptFetch(
   bodyPayload: Record<string, unknown>,
   options?: { timeoutMs?: number; maxAttempts?: number }
 ) {
-  const timeoutMs = options?.timeoutMs ?? 40_000;
-  const maxAttempts = Math.max(1, options?.maxAttempts ?? 3);
+  const defaultTimeout = bodyPayload.action === 'push' ? 60_000 : 45_000;
+  const timeoutMs = options?.timeoutMs ?? defaultTimeout;
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 4);
   let lastError: Error | null = null;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -393,7 +420,7 @@ async function appsScriptFetch(
         const htmlMsg = classifyAppsScriptHtmlError(res.status, text);
         const retryableHtml = res.status >= 500 || res.status === 429;
         if (retryableHtml && attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, 400 * attempt));
+          await new Promise((r) => setTimeout(r, getAppsScriptRetryDelayMs(attempt, res.status, htmlMsg)));
           continue;
         }
         throw new Error(htmlMsg);
@@ -406,7 +433,7 @@ async function appsScriptFetch(
         const parseErr = new Error(`Respons Apps Script tidak valid (HTTP ${res.status}).`);
         if (isRetryableAppsScriptFailure(res.status, parseErr.message) && attempt < maxAttempts) {
           lastError = parseErr;
-          await new Promise((r) => setTimeout(r, 400 * attempt));
+          await new Promise((r) => setTimeout(r, getAppsScriptRetryDelayMs(attempt, res.status, parseErr.message)));
           continue;
         }
         throw parseErr;
@@ -416,7 +443,7 @@ async function appsScriptFetch(
         const errMsg = json?.error || `Apps Script error (HTTP ${res.status})`;
         if (isRetryableAppsScriptFailure(res.status, errMsg) && attempt < maxAttempts) {
           lastError = new Error(errMsg);
-          await new Promise((r) => setTimeout(r, 500 * attempt));
+          await new Promise((r) => setTimeout(r, getAppsScriptRetryDelayMs(attempt, res.status, errMsg)));
           continue;
         }
         throw new Error(errMsg);
@@ -426,7 +453,7 @@ async function appsScriptFetch(
       const e = err instanceof Error ? err : new Error(String(err));
       lastError = e;
       if (attempt < maxAttempts && isRetryableAppsScriptFailure(0, e.message)) {
-        await new Promise((r) => setTimeout(r, 500 * attempt));
+        await new Promise((r) => setTimeout(r, getAppsScriptRetryDelayMs(attempt, 0, e.message)));
         continue;
       }
       throw e;
@@ -1343,110 +1370,42 @@ function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged,
   return targetRows;
 }
 
-function readAllSipusTabs_(tabs) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var sheetList = tabs && tabs.length ? tabs : ss.getSheets().map(function(s) { return s.getName(); });
-  var valueRanges = sheetList.map(function(name) {
-    var sh = ss.getSheetByName(name);
-    if (!sh) return { range: name + '!A:ZZ', values: [] };
-    var lastRow = sh.getLastRow();
-    var lastCol = sh.getLastColumn();
-    if (lastRow < 1 || lastCol < 1) return { range: name + '!A:ZZ', values: [] };
-    // Menggunakan getDisplayValues() menjaga tanggal yyyy-MM-dd, jam HH:mm, serta angka nol di depan tidak rusak
-    var clean = sh.getRange(1, 1, lastRow, lastCol).getDisplayValues();
-    return { range: name + '!A:ZZ', values: clean };
-  });
-  var triggerCheck = ensureSipusAutoTriggers_(false);
-  return {
-    ok: true,
-    schemaVersion: SIPUS_SCHEMA_VERSION,
-    spreadsheetId: ss.getId(),
-    spreadsheetUrl: ss.getUrl(),
-    title: ss.getName(),
-    autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
-    triggersInstalled: triggerCheck.installed,
-    valueRanges: valueRanges
-  };
+function withSpreadsheetRetry_(fn) {
+  var lastErr;
+  for (var attempt = 0; attempt < 2; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      lastErr = err;
+      var msg = String(err && err.message ? err.message : err).toLowerCase();
+      var retryable =
+        msg.indexOf('service spreadsheets') !== -1 ||
+        msg.indexOf('timed out') !== -1 ||
+        msg.indexOf('server error') !== -1 ||
+        msg.indexOf('lock') !== -1;
+      if (!retryable || attempt === 1) {
+        throw err;
+      }
+      Utilities.sleep(700);
+    }
+  }
+  throw lastErr;
 }
 
-function writeSipusPayloadToSheet_(payload) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var cache = CacheService.getScriptCache();
-  var props = PropertiesService.getScriptProperties();
-  cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
-  props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
-  try {
-    if (payload.appUrl) {
-      saveSipusAppUrl_(payload.appUrl);
-    }
-    var data = payload.data || {};
-    var tabNames = Object.keys(data);
-
-    for (var i = 0; i < tabNames.length; i++) {
-      var name = tabNames[i];
-      var rows = data[name] || [];
+function readAllSipusTabs_(tabs) {
+  return withSpreadsheetRetry_(function() {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetList = tabs && tabs.length ? tabs : ss.getSheets().map(function(s) { return s.getName(); });
+    var valueRanges = sheetList.map(function(name) {
       var sh = ss.getSheetByName(name);
-      var isNewSheet = false;
-      if (!sh) {
-        sh = ss.insertSheet(name);
-        isNewSheet = true;
-      }
-
-      if (rows.length === 0 || !rows[0] || rows[0].length === 0) {
-        sh.clearContents();
-        continue;
-      }
-
-      var maxCols = rows[0].length;
-      var headers = rows[0].map(function(h) { return String(h === null || h === undefined ? '' : h); });
-      var headerKey = 'SIPUS_HDR_' + name;
-      var vrowsKey = 'SIPUS_VROWS_' + name;
-      var prevHeaderStr = props.getProperty(headerKey) || '';
-      var prevValidatedRows = Number(props.getProperty(vrowsKey) || '0') || 0;
-      var curHeaderStr = headers.join('|');
-      var headerChanged = isNewSheet || prevHeaderStr !== curHeaderStr;
-
-      var formatted = rows.map(function(r) {
-        var out = [];
-        for (var c = 0; c < maxCols; c++) {
-          var v = r[c];
-          out.push(v === null || v === undefined ? '' : String(v));
-        }
-        return out;
-      });
-
-      var prevLastRow = sh.getLastRow();
-      var prevLastCol = sh.getLastColumn();
-
-      // Bersihkan sisa baris/kolom lama jika data menyusut atau skema kolom berubah
-      if (prevLastRow > formatted.length) {
-        sh.getRange(formatted.length + 1, 1, prevLastRow - formatted.length, Math.max(prevLastCol, maxCols)).clearContent();
-      }
-      if (prevLastCol > maxCols && prevLastRow > 0) {
-        sh.getRange(1, maxCols + 1, prevLastRow, prevLastCol - maxCols).clearContent();
-      }
-
-      var rng = sh.getRange(1, 1, formatted.length, maxCols);
-      rng.setNumberFormat('@');
-      rng.setValues(formatted);
-
-      var newValidatedRows = applySipusTabFormatting_(
-        sh,
-        name,
-        headers,
-        Math.max(0, formatted.length - 1),
-        headerChanged,
-        prevValidatedRows
-      );
-      if (headerChanged) {
-        props.setProperty(headerKey, curHeaderStr);
-      }
-      if (newValidatedRows !== prevValidatedRows) {
-        props.setProperty(vrowsKey, String(newValidatedRows));
-      }
-    }
-
-    SpreadsheetApp.flush();
+      if (!sh) return { range: name + '!A:ZZ', values: [] };
+      var lastRow = sh.getLastRow();
+      var lastCol = sh.getLastColumn();
+      if (lastRow < 1 || lastCol < 1) return { range: name + '!A:ZZ', values: [] };
+      // Menggunakan getDisplayValues() menjaga tanggal yyyy-MM-dd, jam HH:mm, serta angka nol di depan tidak rusak
+      var clean = sh.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+      return { range: name + '!A:ZZ', values: clean };
+    });
     var triggerCheck = ensureSipusAutoTriggers_(false);
     return {
       ok: true,
@@ -1456,12 +1415,106 @@ function writeSipusPayloadToSheet_(payload) {
       title: ss.getName(),
       autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
       triggersInstalled: triggerCheck.installed,
-      syncedAt: new Date().toISOString()
+      valueRanges: valueRanges
     };
-  } finally {
+  });
+}
+
+function writeSipusPayloadToSheet_(payload) {
+  return withSpreadsheetRetry_(function() {
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var cache = CacheService.getScriptCache();
+    var props = PropertiesService.getScriptProperties();
+    cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
     props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
-    cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
-  }
+    try {
+      if (payload.appUrl) {
+        saveSipusAppUrl_(payload.appUrl);
+      }
+      var data = payload.data || {};
+      var tabNames = Object.keys(data);
+
+      for (var i = 0; i < tabNames.length; i++) {
+        var name = tabNames[i];
+        var rows = data[name] || [];
+        var sh = ss.getSheetByName(name);
+        var isNewSheet = false;
+        if (!sh) {
+          sh = ss.insertSheet(name);
+          isNewSheet = true;
+        }
+
+        if (rows.length === 0 || !rows[0] || rows[0].length === 0) {
+          sh.clearContents();
+          continue;
+        }
+
+        var maxCols = rows[0].length;
+        var headers = rows[0].map(function(h) { return String(h === null || h === undefined ? '' : h); });
+        var headerKey = 'SIPUS_HDR_' + name;
+        var vrowsKey = 'SIPUS_VROWS_' + name;
+        var prevHeaderStr = props.getProperty(headerKey) || '';
+        var prevValidatedRows = Number(props.getProperty(vrowsKey) || '0') || 0;
+        var curHeaderStr = headers.join('|');
+        var headerChanged = isNewSheet || prevHeaderStr !== curHeaderStr;
+
+        var formatted = rows.map(function(r) {
+          var out = [];
+          for (var c = 0; c < maxCols; c++) {
+            var v = r[c];
+            out.push(v === null || v === undefined ? '' : String(v));
+          }
+          return out;
+        });
+
+        var prevLastRow = sh.getLastRow();
+        var prevLastCol = sh.getLastColumn();
+
+        // Bersihkan sisa baris/kolom lama jika data menyusut atau skema kolom berubah
+        if (prevLastRow > formatted.length) {
+          sh.getRange(formatted.length + 1, 1, prevLastRow - formatted.length, Math.max(prevLastCol, maxCols)).clearContent();
+        }
+        if (prevLastCol > maxCols && prevLastRow > 0) {
+          sh.getRange(1, maxCols + 1, prevLastRow, prevLastCol - maxCols).clearContent();
+        }
+
+        var rng = sh.getRange(1, 1, formatted.length, maxCols);
+        rng.setNumberFormat('@');
+        rng.setValues(formatted);
+
+        var newValidatedRows = applySipusTabFormatting_(
+          sh,
+          name,
+          headers,
+          Math.max(0, formatted.length - 1),
+          headerChanged,
+          prevValidatedRows
+        );
+        if (headerChanged) {
+          props.setProperty(headerKey, curHeaderStr);
+        }
+        if (newValidatedRows !== prevValidatedRows) {
+          props.setProperty(vrowsKey, String(newValidatedRows));
+        }
+      }
+
+      SpreadsheetApp.flush();
+      var triggerCheck = ensureSipusAutoTriggers_(false);
+      return {
+        ok: true,
+        schemaVersion: SIPUS_SCHEMA_VERSION,
+        spreadsheetId: ss.getId(),
+        spreadsheetUrl: ss.getUrl(),
+        title: ss.getName(),
+        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        triggersInstalled: triggerCheck.installed,
+        syncedAt: new Date().toISOString()
+      };
+    } finally {
+      props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
+      cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
+    }
+  });
 }
 
 function doGet(e) {
@@ -1777,6 +1830,11 @@ function testSipusConnection() {
 
 function ensureSipusAutoTriggers_(forceRecreate) {
   try {
+    var props = PropertiesService.getScriptProperties();
+    var verifiedMs = Number(props.getProperty('SIPUS_TRIGGERS_VERIFIED_MS') || '0') || 0;
+    if (!forceRecreate && props.getProperty('SIPUS_TRIGGERS_INSTALLED') === '1' && verifiedMs > 0 && (Date.now() - verifiedMs) < 1800000) {
+      return { installed: true, error: '' };
+    }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var triggers = ScriptApp.getProjectTriggers();
     var hasEdit = false;
@@ -1805,7 +1863,8 @@ function ensureSipusAutoTriggers_(forceRecreate) {
     if (forceRecreate || !hasTime) {
       ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(1).create();
     }
-    PropertiesService.getScriptProperties().setProperty('SIPUS_TRIGGERS_INSTALLED', '1');
+    props.setProperty('SIPUS_TRIGGERS_INSTALLED', '1');
+    props.setProperty('SIPUS_TRIGGERS_VERIFIED_MS', String(Date.now()));
     return { installed: true, error: '' };
   } catch (err) {
     return {
@@ -1875,6 +1934,51 @@ export async function resolveSyncTarget(
   return null;
 }
 
+const timedResumeTimers = new WeakMap<DatabaseSync, ReturnType<typeof setTimeout>>();
+
+export function hasActiveStockOpnameSession(db: DatabaseSync): boolean {
+  try {
+    return Boolean(db.prepare("SELECT 1 FROM stock_opnames WHERE status != 'DISAHKAN' LIMIT 1").get());
+  } catch {
+    return false;
+  }
+}
+
+export function cancelTimedAutoSyncResume(db: DatabaseSync) {
+  const existing = timedResumeTimers.get(db);
+  if (existing) {
+    clearTimeout(existing);
+    timedResumeTimers.delete(db);
+  }
+}
+
+export function scheduleTimedAutoSyncResume(
+  db: DatabaseSync,
+  pausedUntilMs: number,
+  actorUsername = 'auto-resume'
+) {
+  cancelTimedAutoSyncResume(db);
+  if (!Number.isFinite(pausedUntilMs)) return;
+  const delayMs = Math.max(50, pausedUntilMs - Date.now() + 50);
+  const timer = setTimeout(() => {
+    timedResumeTimers.delete(db);
+    void (async () => {
+      try {
+        const st = getSheetsIntegrationStatus(db);
+        if (st.connected && st.autoSync && hasPendingLocalChanges(db) && st.mode !== 'oauth') {
+          await syncMutationToSheetsNow(db, actorUsername);
+        }
+      } catch {
+        // Ignore if database already closed during shutdown/tests
+      }
+    })();
+  }, delayMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+  timedResumeTimers.set(db, timer);
+}
+
 export function resolveEffectiveAutoSyncPause(db: DatabaseSync): {
   autoSyncEnabled: boolean;
   isTimedPause: boolean;
@@ -1892,7 +1996,9 @@ export function resolveEffectiveAutoSyncPause(db: DatabaseSync): {
   if (pausedUntilRaw) {
     const pausedUntilMs = Date.parse(pausedUntilRaw);
     const now = Date.now();
-    if (Number.isFinite(pausedUntilMs) && pausedUntilMs > now) {
+    const isStockOpnamePause = !reasonRaw || reasonRaw === 'stock_opname';
+    const stillInStockOpname = !isStockOpnamePause || hasActiveStockOpnameSession(db);
+    if (Number.isFinite(pausedUntilMs) && pausedUntilMs > now && stillInStockOpname) {
       const remainingSeconds = Math.max(1, Math.ceil((pausedUntilMs - now) / 1000));
       const durationMinutes = Number(minutesRaw || 0) || Math.max(1, Math.ceil(remainingSeconds / 60));
       return {
@@ -1906,7 +2012,8 @@ export function resolveEffectiveAutoSyncPause(db: DatabaseSync): {
       };
     }
 
-    // Timed pause expired -> automatically clear pause and re-enable auto-sync
+    // Timed pause expired or Stock Opname process already finished -> automatically clear pause and re-enable auto-sync
+    cancelTimedAutoSyncResume(db);
     setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', 'auto-resume');
     setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', 'auto-resume');
     setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', 'auto-resume');
@@ -1946,6 +2053,7 @@ export function setAutoSyncPauseState(
 ) {
   const actor = options.actorUsername || 'system';
   if (options.enabled) {
+    cancelTimedAutoSyncResume(db);
     setSettingValue(db, 'google_sheets_auto_sync', '1', actor);
     setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actor);
     setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', actor);
@@ -1956,12 +2064,15 @@ export function setAutoSyncPauseState(
   const mins = Number(options.durationMinutes || 0);
   if (Number.isFinite(mins) && mins > 0) {
     const clampedMins = Math.min(240, Math.max(1, Math.round(mins)));
-    const pausedUntilIso = new Date(Date.now() + clampedMins * 60_000).toISOString();
+    const pausedUntilMs = Date.now() + clampedMins * 60_000;
+    const pausedUntilIso = new Date(pausedUntilMs).toISOString();
     setSettingValue(db, 'google_sheets_auto_sync', '1', actor);
     setSettingValue(db, 'google_sheets_auto_sync_paused_until', pausedUntilIso, actor);
     setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', String(clampedMins), actor);
-    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', cleanStr(options.reason, 50) || 'stock_opname', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', 'stock_opname', actor);
+    scheduleTimedAutoSyncResume(db, pausedUntilMs, actor);
   } else {
+    cancelTimedAutoSyncResume(db);
     setSettingValue(db, 'google_sheets_auto_sync', '0', actor);
     setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actor);
     setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actor);
@@ -2000,8 +2111,16 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
         reason: '',
         justExpired: false,
       };
-  if (connected && pauseState.justExpired && mode === 'apps_script') {
-    void setAppsScriptAutoSyncRemote(db, true, 'auto-resume');
+  if (connected && pauseState.isTimedPause && pauseState.pausedUntil && !timedResumeTimers.has(db)) {
+    scheduleTimedAutoSyncResume(db, Date.parse(pauseState.pausedUntil), 'auto-resume');
+  }
+  if (connected && pauseState.justExpired) {
+    if (mode === 'apps_script') {
+      void setAppsScriptAutoSyncRemote(db, true, 'auto-resume');
+    }
+    if (mode !== 'oauth' && hasPendingLocalChanges(db)) {
+      void syncMutationToSheetsNow(db, 'auto-resume').catch(() => {});
+    }
   }
 
   const autoSync = connected ? pauseState.autoSyncEnabled : false;
@@ -4299,11 +4418,7 @@ export function syncAutoWithSheets(
   );
 }
 
-export async function syncAutoWithSheetsAuto(
-  db: DatabaseSync,
-  actorUsername: string,
-  oauthAccessToken?: string
-): Promise<{
+type AutoSyncOutcome = {
   mode: 'push' | 'pull';
   pushed: boolean;
   changed: boolean;
@@ -4311,12 +4426,62 @@ export async function syncAutoWithSheetsAuto(
   insertedCount: number;
   deletedCount: number;
   syncedAt: string;
-}> {
+};
+
+const autoSyncInFlightByDb = new WeakMap<DatabaseSync, Map<string, Promise<AutoSyncOutcome>>>();
+const autoSyncFollowUpByDb = new WeakMap<DatabaseSync, Set<string>>();
+
+export async function syncAutoWithSheetsAuto(
+  db: DatabaseSync,
+  actorUsername: string,
+  oauthAccessToken?: string
+): Promise<AutoSyncOutcome> {
   const target = await resolveSyncTarget(db, oauthAccessToken);
   if (!target) {
     throw new Error('Sinkronisasi Spreadsheet belum terkonfigurasi atau sesi Google belum aktif.');
   }
-  return runWithSheetLock(target.lockKey, () => runConflictSafeAutoSyncUnlocked(db, target, actorUsername));
+
+  let dbInFlight = autoSyncInFlightByDb.get(db);
+  if (!dbInFlight) {
+    dbInFlight = new Map<string, Promise<AutoSyncOutcome>>();
+    autoSyncInFlightByDb.set(db, dbInFlight);
+  }
+  let dbFollowUp = autoSyncFollowUpByDb.get(db);
+  if (!dbFollowUp) {
+    dbFollowUp = new Set<string>();
+    autoSyncFollowUpByDb.set(db, dbFollowUp);
+  }
+
+  const coalesceKey = `${target.mode}:${target.lockKey}`;
+  const existing = dbInFlight.get(coalesceKey);
+  if (existing) {
+    if (hasPendingLocalChanges(db)) {
+      dbFollowUp.add(coalesceKey);
+    }
+    return existing;
+  }
+
+  const runLoop = (async (): Promise<AutoSyncOutcome> => {
+    let outcome = await runWithSheetLock(target.lockKey, () =>
+      runConflictSafeAutoSyncUnlocked(db, target, actorUsername)
+    );
+    while (dbFollowUp.has(coalesceKey)) {
+      dbFollowUp.delete(coalesceKey);
+      if (!hasPendingLocalChanges(db)) break;
+      const latestSt = getSheetsIntegrationStatus(db);
+      if (!latestSt.connected || !latestSt.autoSync) break;
+      outcome = await runWithSheetLock(target.lockKey, () =>
+        runConflictSafeAutoSyncUnlocked(db, target, actorUsername)
+      );
+    }
+    return outcome;
+  })().finally(() => {
+    dbInFlight.delete(coalesceKey);
+    dbFollowUp.delete(coalesceKey);
+  });
+
+  dbInFlight.set(coalesceKey, runLoop);
+  return runLoop;
 }
 
 export async function syncMutationToSheetsNow(
@@ -4529,15 +4694,14 @@ export async function resumeAndSyncAfterStockOpname(
   actorUsername: string,
   oauthAccessToken?: string
 ) {
-  const preStatus = getSheetsIntegrationStatus(db);
-  setAutoSyncPauseState(db, {
+  const preStatus = setAutoSyncPauseState(db, {
     enabled: true,
     actorUsername,
   });
 
   if (!preStatus.connected) {
     return {
-      status: getSheetsIntegrationStatus(db),
+      status: preStatus,
       sheetsSync: { connected: false, synced: false, queued: false },
     };
   }
@@ -4605,38 +4769,79 @@ export async function syncSheetsForPublicViewIfNeeded(
   return task;
 }
 
-export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 1200) {
+export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 15_000) {
   let inFlight = false;
+  let stopped = false;
+  let consecutiveErrors = 0;
+  let nextTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleNext = (delayMs: number) => {
+    if (stopped) return;
+    if (nextTimer) clearTimeout(nextTimer);
+    nextTimer = setTimeout(() => {
+      void runTick();
+    }, delayMs);
+    if (typeof nextTimer.unref === 'function') {
+      nextTimer.unref();
+    }
+  };
+
   const runTick = async () => {
-    if (inFlight) return;
+    if (stopped || inFlight) return;
     inFlight = true;
+    let nextDelay = Math.max(4_000, intervalMs);
     try {
       const status = getSheetsIntegrationStatus(db);
-      if (!status.connected || !status.autoSync) return;
-      if (status.mode !== 'apps_script' && status.mode !== 'service_account') return;
+      if (!status.connected || !status.autoSync) {
+        consecutiveErrors = 0;
+        return;
+      }
+      if (status.mode !== 'apps_script' && status.mode !== 'service_account') {
+        consecutiveErrors = 0;
+        return;
+      }
       const hasUsers = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt > 0;
       if (!hasUsers) return;
+
       await syncAutoWithSheetsAuto(db, 'auto-sync');
+      consecutiveErrors = 0;
+      nextDelay =
+        status.mode === 'service_account'
+          ? Math.max(2_000, Math.min(intervalMs, 5_000))
+          : Math.max(4_000, intervalMs);
     } catch (err) {
+      consecutiveErrors += 1;
       const msg = err instanceof Error ? err.message : 'Sinkronisasi latar gagal.';
       try {
         setSettingValue(db, 'google_sheets_last_error', msg.slice(0, 300), 'auto-sync');
       } catch {
         // Ignore if db is closed
       }
+      nextDelay = Math.min(60_000, 5_000 * 2 ** Math.min(consecutiveErrors - 1, 4));
     } finally {
       inFlight = false;
+      if (!stopped) {
+        try {
+          if (consecutiveErrors === 0 && hasPendingLocalChanges(db)) {
+            nextDelay = 3_000;
+          }
+        } catch {
+          // Ignore if db is closed
+        }
+        scheduleNext(nextDelay);
+      }
     }
   };
 
-  const bootTimer = setTimeout(() => {
-    void runTick();
-  }, 150);
-  bootTimer.unref();
+  scheduleNext(1500);
 
-  const timer = setInterval(() => {
-    void runTick();
-  }, Math.max(800, intervalMs));
-  timer.unref();
-  return timer;
+  return {
+    stop: () => {
+      stopped = true;
+      if (nextTimer) {
+        clearTimeout(nextTimer);
+        nextTimer = null;
+      }
+    },
+  };
 }

@@ -56,7 +56,7 @@ async function startServer() {
   };
 
   setInterval(scheduleBackupCheck, 60 * 60_000).unref();
-  startBackgroundSheetsSync(db, 1500);
+  startBackgroundSheetsSync(db, 15_000);
 
   const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`SIPUS Server berjalan pada http://0.0.0.0:${port}`);

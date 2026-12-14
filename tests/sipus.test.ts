@@ -12,6 +12,7 @@ import {
   getSheetsIntegrationStatus,
   installAppsScriptAutoTriggersRemote,
   parseAppsScriptUrl,
+  scheduleTimedAutoSyncResume,
 } from '../src/server/sheetsSync.ts';
 import { restoreApiRequestUrl } from '../api/index.ts';
 import { buildStockOpnamePdfDoc, type PdfStockOpnamePayload } from '../src/client/utils/stockOpnamePdf.ts';
@@ -4896,35 +4897,13 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(conn.status, 200);
   assert.equal(conn.data.autoSync, true);
 
-  // 2) Verify all preset pause durations (5, 10, 15, 20, 30, 60 min) work including for PETUGAS role
-  for (const mins of [5, 10, 15, 20, 30, 60]) {
-    const pauseRes = await ctx.req('/sheets/auto-sync', {
-      method: 'POST',
-      token: petugasToken,
-      body: { enabled: false, durationMinutes: mins, reason: 'stock_opname' },
-    });
-    assert.equal(pauseRes.status, 200);
-    assert.equal(pauseRes.data.autoSync, false);
-    assert.equal(pauseRes.data.autoSyncPaused, true);
-    assert.equal(pauseRes.data.autoSyncPauseDurationMinutes, mins);
-    assert.ok(pauseRes.data.autoSyncPauseRemainingSeconds > (mins - 1) * 60);
-    assert.equal(lastAutoSyncFlagFromGas, false);
-  }
-
-  // Invalid pause duration (> 240 or <= 0) rejected
-  const badPause = await ctx.req('/sheets/auto-sync', {
+  // 2) Timed pause (5..60 min) MUST be rejected when NO Stock Opname session is currently active
+  const rejectNoOpnamePause = await ctx.req('/sheets/auto-sync', {
     method: 'POST',
     token: petugasToken,
-    body: { enabled: false, durationMinutes: 300 },
+    body: { enabled: false, durationMinutes: 15, reason: 'stock_opname' },
   });
-  assert.equal(badPause.status, 400);
-
-  // Resume back before testing session creation pause
-  await ctx.req('/sheets/auto-sync', {
-    method: 'POST',
-    token: petugasToken,
-    body: { enabled: true, syncNow: true },
-  });
+  assert.equal(rejectNoOpnamePause.status, 400);
 
   // 3) Start Stock Opname with auto_sync_pause_minutes: 20 -> automatically pauses Auto-Sync
   const pushCountBeforePause = pushCallCount;
@@ -4945,6 +4924,29 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(soStartRes.data.sheetsStatus.autoSyncPaused, true);
   assert.equal(soStartRes.data.sheetsStatus.autoSyncPauseDurationMinutes, 20);
 
+  // While Stock Opname is BERJALAN, all preset pause durations (5, 10, 15, 20, 30, 60 min) work including for PETUGAS role
+  for (const mins of [5, 10, 15, 20, 30, 60]) {
+    const pauseRes = await ctx.req('/sheets/auto-sync', {
+      method: 'POST',
+      token: petugasToken,
+      body: { enabled: false, durationMinutes: mins, reason: 'stock_opname' },
+    });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(pauseRes.data.autoSync, false);
+    assert.equal(pauseRes.data.autoSyncPaused, true);
+    assert.equal(pauseRes.data.autoSyncPauseDurationMinutes, mins);
+    assert.ok(pauseRes.data.autoSyncPauseRemainingSeconds > (mins - 1) * 60);
+    assert.equal(lastAutoSyncFlagFromGas, false);
+  }
+
+  // Invalid pause duration (> 240) rejected
+  const badPause = await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: false, durationMinutes: 300 },
+  });
+  assert.equal(badPause.status, 400);
+
   // While paused, scanning books saves locally in SQLite and marks dirty='1', WITHOUT pushing to Spreadsheet!
   const scanPausedRes = await ctx.req(`/stock-opnames/${opnameId}/scan`, {
     method: 'POST',
@@ -4964,26 +4966,27 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(statusWhilePaused.data.autoSync, false);
   assert.equal(statusWhilePaused.data.dirty, true);
 
-  // 4) Petugas finishes scanning and clicks "Selesai Stock Opname & Sinkronkan Sekarang" -> immediately resumes & saves to Sheets
-  const finishSyncRes = await ctx.req('/sheets/auto-sync', {
-    method: 'POST',
-    token: petugasToken,
-    body: { enabled: true, syncNow: true, reason: 'stock_opname_finished' },
-  });
-  assert.equal(finishSyncRes.status, 200);
-  assert.equal(finishSyncRes.data.autoSync, true);
-  assert.equal(finishSyncRes.data.autoSyncPaused, false);
-  assert.equal(finishSyncRes.data.sheetsSync.synced, true);
+  // 4) Autonomous timer expiration WITHOUT pressing any button -> server timer auto-resumes & pushes to Google Sheets!
+  const soonIso = new Date(Date.now() + 80).toISOString();
+  ctx.db.prepare("UPDATE library_settings SET value = ? WHERE key = 'google_sheets_auto_sync_paused_until'").run(soonIso);
+  scheduleTimedAutoSyncResume(ctx.db, Date.now() + 80, 'auto-resume');
+  await new Promise((r) => setTimeout(r, 260));
+
+  assert.ok(pushCallCount > pushCountBeforePause, 'Server timer must autonomously push to Sheets upon duration end');
   assert.equal(lastAutoSyncFlagFromGas, true);
-  assert.ok(pushCallCount > pushCountBeforePause);
   assert.ok((gasStore.values.Stock_Opname || []).some((r) => String(r[1]).startsWith('SO-')));
   assert.ok((gasStore.values.Daftar_Buku_Rusak || []).some((r) => String(r[3]).includes('PAUSE-SO-01')));
 
-  // 5) Test automatic timer expiration: pause for 15 min, backdate paused_until -> /sheets/status auto-resumes & sync-auto pushes
+  const statusAfterAutoExpiry = getSheetsIntegrationStatus(ctx.db);
+  assert.equal(statusAfterAutoExpiry.autoSync, true);
+  assert.equal(statusAfterAutoExpiry.autoSyncPaused, false);
+
+  // 5) Pause again during active Stock Opname, record missing item, then Finalize (Sahkan Berita Acara F-09) ->
+  //    automatically resumes Auto-Sync AND syncs Stock Opname + Daftar_Buku_Hilang + Eksemplar immediately!
   await ctx.req('/sheets/auto-sync', {
     method: 'POST',
     token: petugasToken,
-    body: { enabled: false, durationMinutes: 15, reason: 'stock_opname' },
+    body: { enabled: false, durationMinutes: 30, reason: 'stock_opname' },
   });
   const detail = await ctx.req(`/stock-opnames/${opnameId}`, { token: petugasToken });
   const item2 = detail.data.items.find((i: any) => i.accession_number_snapshot === 'PAUSE-SO-02');
@@ -4992,26 +4995,7 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
     token: petugasToken,
     body: { finding: 'TIDAK_DITEMUKAN', follow_up_plan: 'Cek ulang rak sejarah' },
   });
-  // Simulate timer expiring 1 second ago
-  const pastIso = new Date(Date.now() - 1000).toISOString();
-  ctx.db.prepare("UPDATE library_settings SET value = ? WHERE key = 'google_sheets_auto_sync_paused_until'").run(pastIso);
 
-  const statusAfterExpiry = await ctx.req('/sheets/status', { token: petugasToken });
-  assert.equal(statusAfterExpiry.status, 200);
-  assert.equal(statusAfterExpiry.data.autoSync, true);
-  assert.equal(statusAfterExpiry.data.autoSyncPaused, false);
-
-  const syncAfterExpiry = await ctx.req('/sheets/sync-auto', { method: 'POST', token: petugasToken });
-  assert.equal(syncAfterExpiry.status, 200);
-  assert.equal(syncAfterExpiry.data.pushed, true);
-  assert.ok((gasStore.values.Daftar_Buku_Hilang || []).some((r) => String(r[3]).includes('PAUSE-SO-02')));
-
-  // 6) Test finalizing Stock Opname (Sahkan Berita Acara F-09) while paused -> auto-resumes AND syncs Stock Opname + Eksemplar immediately!
-  await ctx.req('/sheets/auto-sync', {
-    method: 'POST',
-    token: adminToken,
-    body: { enabled: false, durationMinutes: 30, reason: 'stock_opname' },
-  });
   const finalizeRes = await ctx.req(`/stock-opnames/${opnameId}/finalize`, {
     method: 'POST',
     token: adminToken,
@@ -5027,8 +5011,8 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(finalizeRes.data.sheetsStatus.autoSyncPaused, false);
   assert.equal(finalizeRes.data.sheetsSync.synced, true);
   assert.equal(lastAutoSyncFlagFromGas, true);
+  assert.ok((gasStore.values.Daftar_Buku_Hilang || []).some((r) => String(r[3]).includes('PAUSE-SO-02')));
 
-  // Verify Eksemplar statuses synced to Google Sheet immediately upon finalization
   const copy1Row = (gasStore.values.Eksemplar || []).find((r) => r[2] === 'PAUSE-SO-01');
   const copy2Row = (gasStore.values.Eksemplar || []).find((r) => r[2] === 'PAUSE-SO-02');
   assert.ok(copy1Row && copy2Row);
@@ -5036,7 +5020,185 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(copy1Row[9], 'PERBAIKAN');
   assert.equal(copy2Row[8], 'HILANG');
   assert.equal(copy2Row[9], 'HILANG');
+
+  // 6) Once Stock Opname is finalized (no BERJALAN session), timed pause is rejected (400) again
+  const rejectAfterFinish = await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: false, durationMinutes: 10, reason: 'stock_opname' },
+  });
+  assert.equal(rejectAfterFinish.status, 400);
+
+  // 7) Deleting the active Stock Opname session while paused also autonomously re-enables Auto-Sync & syncs
+  const soTempRes = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: adminToken,
+    body: { scope_type: 'ALL', team_members: 'Sesi Batal', auto_sync_pause_minutes: 10 },
+  });
+  assert.equal(soTempRes.status, 201);
+  assert.equal(soTempRes.data.sheetsStatus.autoSync, false);
+
+  const delTempRes = await ctx.req(`/stock-opnames/${soTempRes.data.id}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(delTempRes.status, 200);
+  assert.equal(delTempRes.data.sheetsStatus.autoSync, true);
+  assert.equal(delTempRes.data.sheetsStatus.autoSyncPaused, false);
 });
+
+test('27. Transient "Service Spreadsheets failed" Auto-Retry Recovery & Concurrent Sync Coalescing', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const gasUrl = 'https://script.google.com/macros/s/AKfycbRetrySheetsService123/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+    pullCalls: number;
+    pushCalls: number;
+    failNextPullWithSpreadsheetsError: boolean;
+    failNextPushWithSpreadsheetsError: boolean;
+    pullDelayMs: number;
+  } = {
+    spreadsheetId: '11dlJldi9dA74ULCr8JA1paZXx5VA0qG8xUQql8EePso',
+    title: 'SIPUS ALBASHIROH',
+    values: {},
+    pullCalls: 0,
+    pushCalls: 0,
+    failNextPullWithSpreadsheetsError: false,
+    failNextPushWithSpreadsheetsError: false,
+    pullDelayMs: 0,
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith(gasUrl)) {
+      return origFetch(input, init);
+    }
+    const payload = JSON.parse(String(init?.body || '{}'));
+    if (payload.action === 'pull') {
+      gasStore.pullCalls += 1;
+      if (gasStore.pullDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, gasStore.pullDelayMs));
+      }
+      if (gasStore.failNextPullWithSpreadsheetsError) {
+        gasStore.failNextPullWithSpreadsheetsError = false;
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: `Service Spreadsheets failed while accessing document with ID ${gasStore.spreadsheetId}.`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const tabs: string[] = payload.tabs || Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'push') {
+      gasStore.pushCalls += 1;
+      if (gasStore.failNextPushWithSpreadsheetsError) {
+        gasStore.failNextPushWithSpreadsheetsError = false;
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            error: `Service Spreadsheets failed while accessing document with ID ${gasStore.spreadsheetId}.`,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const data = payload.data || {};
+      for (const [tab, rows] of Object.entries(data)) {
+        gasStore.values[tab] = rows as unknown[][];
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, triggersInstalled: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminretry', full_name: 'Admin Retry', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Verify Code.gs template includes Spreadsheet retry wrapper
+  const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
+  assert.equal(tplRes.status, 200);
+  assert.ok(String(tplRes.data.scriptCode).includes('withSpreadsheetRetry_'));
+
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+
+  // 1) Simulate transient "Service Spreadsheets failed" on BOTH pull and push during a mutation
+  gasStore.failNextPullWithSpreadsheetsError = true;
+  gasStore.failNextPushWithSpreadsheetsError = true;
+
+  const rackRes = await ctx.req('/master/racks', {
+    method: 'POST',
+    token: adminToken,
+    body: { code: 'R-RETRY', name: 'Rak Uji Retry', location_detail: 'Lantai 1' },
+  });
+  assert.equal(rackRes.status, 201);
+  assert.equal(rackRes.data.sheetsSync.synced, true);
+  assert.ok((gasStore.values.Master_Kelas_Rak_Kategori || []).some((r) => r[0] === 'RAK' && r[1] === 'R-RETRY'));
+
+  const stAfterRetry = await ctx.req('/sheets/status', { token: adminToken });
+  assert.equal(stAfterRetry.status, 200);
+  assert.equal(stAfterRetry.data.lastError, '');
+  assert.equal(stAfterRetry.data.dirty, false);
+
+  // 2) Concurrent idle sync-auto calls coalesce into a single GAS pull instead of stacking duplicate pulls
+  const pullsBeforeCoalesce = gasStore.pullCalls;
+  gasStore.pullDelayMs = 100;
+  const [c1, c2, c3] = await Promise.all([
+    ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken }),
+    ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken }),
+    ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken }),
+  ]);
+  gasStore.pullDelayMs = 0;
+  assert.equal(c1.status, 200);
+  assert.equal(c2.status, 200);
+  assert.equal(c3.status, 200);
+  assert.equal(gasStore.pullCalls - pullsBeforeCoalesce, 1, '3 concurrent idle syncs must coalesce to 1 GAS pull');
+});
+
 
 
 

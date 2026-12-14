@@ -202,16 +202,27 @@ function SipusRoot() {
       (!sheetsStatus.requiresGoogleLogin || googleHasToken)
   );
 
-  // Immediately push/sync after every website mutation
+  // Immediately push/sync after every website mutation when needed (skip if server already synced)
   useEffect(() => {
     if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
 
-    const onMutationCompleted = () => {
+    const onMutationCompleted = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sheetsSync?: { synced?: boolean } }>)?.detail;
       refreshSheetsStatus();
       if (!sheetsStatus.connected || !sheetsStatus.autoSync) return;
-      if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
+      if (detail?.sheetsSync?.synced) return;
+      if (sheetsStatus.requiresGoogleLogin) {
+        if (!getGoogleAccessToken()) return;
+        if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
+        mutationTimerRef.current = window.setTimeout(() => {
+          void runAutoTwoWaySync(false);
+        }, 120);
+        return;
+      }
       if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
-      void runAutoTwoWaySync(false);
+      mutationTimerRef.current = window.setTimeout(() => {
+        refreshSheetsStatus();
+      }, 1500);
     };
 
     window.addEventListener('sipus:mutation-completed', onMutationCompleted);
@@ -228,7 +239,7 @@ function SipusRoot() {
     runAutoTwoWaySync,
   ]);
 
-  // Real-time two-way auto-sync: runs immediately when ready, every 1s when visible, and on window focus
+  // Real-time two-way auto-sync: fast status polling + fallback sync without hammering Apps Script
   useEffect(() => {
     if (!user) return;
     const isOperator = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
@@ -238,14 +249,28 @@ function SipusRoot() {
 
       void runAutoTwoWaySync(false);
 
-      const timer = window.setInterval(() => {
+      const syncIntervalMs = sheetsStatus.requiresGoogleLogin ? 5000 : 20000;
+      const syncTimer = window.setInterval(() => {
         if (document.visibilityState === 'visible') {
           void runAutoTwoWaySync(false);
         }
-      }, 1000);
+      }, syncIntervalMs);
 
+      const statusTimer = !sheetsStatus.requiresGoogleLogin
+        ? window.setInterval(() => {
+            if (document.visibilityState === 'visible') {
+              refreshSheetsStatus();
+            }
+          }, 3000)
+        : null;
+
+      let lastFocusSyncAt = 0;
       const onFocusOrVisible = () => {
-        if (document.visibilityState === 'visible') {
+        if (document.visibilityState !== 'visible') return;
+        refreshSheetsStatus();
+        const now = Date.now();
+        if (now - lastFocusSyncAt >= 5000) {
+          lastFocusSyncAt = now;
           void runAutoTwoWaySync(false);
         }
       };
@@ -253,7 +278,8 @@ function SipusRoot() {
       document.addEventListener('visibilitychange', onFocusOrVisible);
 
       return () => {
-        window.clearInterval(timer);
+        window.clearInterval(syncTimer);
+        if (statusTimer) window.clearInterval(statusTimer);
         window.removeEventListener('focus', onFocusOrVisible);
         document.removeEventListener('visibilitychange', onFocusOrVisible);
       };
@@ -265,7 +291,7 @@ function SipusRoot() {
       if (document.visibilityState === 'visible') {
         refreshSheetsStatus();
       }
-    }, 2000);
+    }, 3000);
     return () => window.clearInterval(statusTimer);
   }, [
     user,

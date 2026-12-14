@@ -13,7 +13,7 @@ import { createLiteracyRouter } from './routes/literacy.ts';
 import { createAdminDocsRouter } from './routes/adminDocs.ts';
 import { createReportsRouter } from './routes/reports.ts';
 import { createSheetsRouter } from './routes/sheets.ts';
-import { getSheetsIntegrationStatus, syncAutoWithSheetsAuto } from './sheetsSync.ts';
+import { getSheetsIntegrationStatus, syncMutationToSheetsNow } from './sheetsSync.ts';
 
 function shouldAutoPushMutation(method: string, reqPath: string): boolean {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) return false;
@@ -118,9 +118,7 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
           if (!st.autoSync) return;
           if (st.requiresGoogleLogin && !googleToken) return;
 
-          const syncPromise = syncAutoWithSheetsAuto(db, 'auto-mutation', googleToken || undefined).catch((err) => {
-            console.error('Auto-sync Google Sheets gagal:', err instanceof Error ? err.message : err);
-          });
+          const syncPromise = syncMutationToSheetsNow(db, 'auto-mutation', googleToken || undefined);
           const requestContext = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[
             Symbol.for('@vercel/request-context')
           ]?.get?.();

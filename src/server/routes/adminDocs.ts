@@ -16,6 +16,7 @@ import {
 } from '../stockOpnameService.ts';
 import {
   getSheetsIntegrationStatus,
+  hasActiveStockOpnameSession,
   resumeAndSyncAfterStockOpname,
   setAppsScriptAutoSyncRemote,
   setAutoSyncPauseState,
@@ -810,7 +811,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     '/stock-opnames/:id',
     requireAuth,
     requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const opnameId = Number(req.params.id);
       const existing = db.prepare('SELECT id, opname_code FROM stock_opnames WHERE id = ?').get(opnameId) as
         | { id: number; opname_code: string }
@@ -829,6 +830,25 @@ export function createAdminDocsRouter(db: DatabaseSync) {
         detail: { opnameCode: existing.opname_code },
         ipAddress: getClientIp(req),
       });
+
+      const pauseReasonRow = db
+        .prepare("SELECT value FROM library_settings WHERE key = 'google_sheets_auto_sync_pause_reason'")
+        .get() as { value?: string } | undefined;
+      const pausedUntilRow = db
+        .prepare("SELECT value FROM library_settings WHERE key = 'google_sheets_auto_sync_paused_until'")
+        .get() as { value?: string } | undefined;
+      const wasStockOpnamePaused =
+        Boolean(pausedUntilRow?.value) && (!pauseReasonRow?.value || pauseReasonRow.value === 'stock_opname');
+
+      if (wasStockOpnamePaused && !hasActiveStockOpnameSession(db)) {
+        const googleToken =
+          typeof req.headers['x-google-access-token'] === 'string'
+            ? req.headers['x-google-access-token'].trim()
+            : '';
+        const syncOutcome = await resumeAndSyncAfterStockOpname(db, req.user!.username, googleToken || undefined);
+        res.locals.sheetsAutoSyncHandled = true;
+        return res.json({ ok: true, sheetsSync: syncOutcome.sheetsSync, sheetsStatus: syncOutcome.status });
+      }
 
       res.json({ ok: true });
     }

@@ -3,12 +3,14 @@ import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
 import { writeAuditLog } from '../audit.ts';
 import {
+  cancelTimedAutoSyncResume,
   connectAppsScriptBridge,
   createSipusSpreadsheet,
   ensureSipusTabs,
   generateAppsScriptCode,
   getOrCreateAppsScriptSyncToken,
   getSheetsIntegrationStatus,
+  hasActiveStockOpnameSession,
   installAppsScriptAutoTriggersRemote,
   parseSpreadsheetId,
   pullSheetsToDatabase,
@@ -401,7 +403,12 @@ export function createSheetsRouter(db: DatabaseSync) {
       if (durationMinutes !== undefined && (!Number.isFinite(durationMinutes) || durationMinutes <= 0 || durationMinutes > 240)) {
         return res.status(400).json({ error: 'Durasi jeda Auto-Sync harus antara 1 sampai 240 menit.' });
       }
-      const reason = cleanStr(req.body?.reason, 50) || (durationMinutes ? 'stock_opname' : 'manual');
+      if (!enabled && durationMinutes !== undefined && !hasActiveStockOpnameSession(db)) {
+        return res.status(400).json({
+          error: 'Jeda Auto-Sync berdurasi (5–60 menit) hanya berlaku saat melakukan proses Stock Opname.',
+        });
+      }
+      const reason = durationMinutes !== undefined ? 'stock_opname' : cleanStr(req.body?.reason, 50) || 'manual';
       const syncNow = Boolean(req.body?.syncNow);
       const googleToken = extractGoogleToken(req);
 
@@ -454,6 +461,7 @@ export function createSheetsRouter(db: DatabaseSync) {
       upsertSetting(db, 'google_spreadsheet_url', '', req.user!.username);
       upsertSetting(db, 'google_spreadsheet_title', '', req.user!.username);
       upsertSetting(db, 'google_sheets_auto_sync', '0', req.user!.username);
+      cancelTimedAutoSyncResume(db);
       upsertSetting(db, 'google_sheets_auto_sync_paused_until', '', req.user!.username);
       upsertSetting(db, 'google_sheets_auto_sync_pause_reason', '', req.user!.username);
       upsertSetting(db, 'google_sheets_auto_sync_pause_minutes', '', req.user!.username);
