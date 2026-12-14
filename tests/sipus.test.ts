@@ -639,7 +639,7 @@ test('Google Sheets Two-Way Real-Time Sync, Auto-Push, Pull Edits & RBAC', async
   });
   assert.equal(deniedCreate.status, 403);
 
-  // Admin membuat Spreadsheet baru -> otomatis menyiapkan 17 tab (termasuk Stock_Opname, Rekap_Stock_Opname, Daftar_Buku_Rusak, Daftar_Buku_Hilang, Keuangan_Perpustakaan & Rekap_Keuangan)
+  // Admin membuat Spreadsheet baru -> otomatis menyiapkan 18 tab (termasuk Survei_Kepuasan, Stock_Opname, Rekap_Stock_Opname, Daftar_Buku_Rusak, Daftar_Buku_Hilang, Keuangan_Perpustakaan & Rekap_Keuangan)
   const created = await ctx.req('/sheets/create', {
     method: 'POST',
     token: adminToken,
@@ -649,7 +649,7 @@ test('Google Sheets Two-Way Real-Time Sync, Auto-Push, Pull Edits & RBAC', async
   assert.equal(created.status, 201);
   assert.equal(created.data.connected, true);
   assert.equal(created.data.autoSync, true);
-  assert.equal(sheetStore.tabs.length, 17);
+  assert.equal(sheetStore.tabs.length, 18);
 
   // Input data via website (dengan X-Google-Access-Token) otomatis ter-push ke Spreadsheet
   const addTitle = await ctx.req('/catalog/titles', {
@@ -4433,6 +4433,197 @@ test('Vercel API URL restoration and cross-instance staff session authentication
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Survei_Kepuasan Sheet: Two-Way Auto-Sync (Public OPAC, Admin Entry, Sheet Edit/Add/Delete)', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-survey-sync-test/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_survey_001',
+    title: 'SIPUS Survey Sync DB',
+    values: {},
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const data = payload.data || {};
+    for (const [tab, rows] of Object.entries(data)) {
+      gasStore.values[tab] = rows as unknown[][];
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        triggersInstalled: true,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminsurvey', full_name: 'Admin Survey', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Verify Code.gs template includes Survei_Kepuasan tab & validations
+  const tplRes = await ctx.req('/sheets/apps-script-template?appUrl=https://katalogbuku.vercel.app', {
+    token: adminToken,
+  });
+  assert.equal(tplRes.status, 200);
+  assert.ok(String(tplRes.data.scriptCode).includes("'Survei_Kepuasan'"));
+  assert.ok(String(tplRes.data.scriptCode).includes("t === 'survei_kepuasan'"));
+
+  // Connect Apps Script bridge
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push', appUrl: 'https://katalogbuku.vercel.app' },
+  });
+  assert.equal(conn.status, 200);
+
+  // Survei_Kepuasan header exported immediately
+  assert.deepEqual(gasStore.values.Survei_Kepuasan?.[0], [
+    'id',
+    'survey_date',
+    'respondent_role',
+    'ease_finding_books',
+    'staff_friendliness',
+    'room_comfort',
+    'collection_availability',
+    'suggestion',
+  ]);
+
+  // 1) Public OPAC F-06 survey submission -> auto-pushes to Survei_Kepuasan sheet
+  const today = new Date().toISOString().slice(0, 10);
+  const pubSurvey = await ctx.req('/opac/surveys', {
+    method: 'POST',
+    body: {
+      survey_date: today,
+      respondent_role: 'Siswa',
+      ease_finding_books: 4,
+      staff_friendliness: 4,
+      room_comfort: 3,
+      collection_availability: 4,
+      suggestion: 'Tambahkan buku sains terbaru.',
+    },
+  });
+  assert.equal(pubSurvey.status, 201);
+  const pubId = pubSurvey.data.id as number;
+  await new Promise((r) => setTimeout(r, 120));
+
+  const sheetAfterPub = gasStore.values.Survei_Kepuasan || [];
+  assert.equal(sheetAfterPub.length, 2);
+  assert.equal(Number(sheetAfterPub[1][0]), pubId);
+  assert.equal(sheetAfterPub[1][2], 'Siswa');
+  assert.equal(sheetAfterPub[1][7], 'Tambahkan buku sains terbaru.');
+
+  // 2) Admin survey entry -> auto-pushes to Survei_Kepuasan sheet
+  const adminSurvey = await ctx.req('/literacy/surveys', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      survey_date: today,
+      respondent_role: 'Guru',
+      ease_finding_books: 4,
+      staff_friendliness: 4,
+      room_comfort: 4,
+      collection_availability: 4,
+      suggestion: 'Sudah sangat baik.',
+    },
+  });
+  assert.equal(adminSurvey.status, 201);
+  const admId = adminSurvey.data.id as number;
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal((gasStore.values.Survei_Kepuasan || []).length, 3);
+
+  // 3) Edit existing survey row + add new row (without ID) directly in Google Sheet -> pull into SIPUS
+  const curSheet = gasStore.values.Survei_Kepuasan || [];
+  const rowPub = curSheet.find((r) => Number(r[0]) === pubId);
+  assert.ok(rowPub);
+  rowPub[5] = '4'; // room_comfort updated from 3 -> 4
+  rowPub[7] = 'Tambahkan buku sains & biografi.';
+  curSheet.push(['', today, 'Umum', 4, 3, 4, 3, 'Ruang baca nyaman dan tenang.']);
+
+  const pullSync = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(pullSync.status, 200);
+  assert.equal(pullSync.data.changed, true);
+
+  const litAfterPull = await ctx.req('/literacy/all', { token: adminToken });
+  assert.equal(litAfterPull.data.surveys.length, 3);
+  const updatedPub = litAfterPull.data.surveys.find((s: any) => s.id === pubId);
+  assert.equal(updatedPub.room_comfort, 4);
+  assert.equal(updatedPub.suggestion, 'Tambahkan buku sains & biografi.');
+  const insertedUmum = litAfterPull.data.surveys.find((s: any) => s.respondent_role === 'Umum');
+  assert.ok(insertedUmum);
+  assert.equal(insertedUmum.suggestion, 'Ruang baca nyaman dan tenang.');
+  // Newly inserted row should now have its ID written back to Sheet
+  assert.ok((gasStore.values.Survei_Kepuasan || []).some((r) => Number(r[0]) === insertedUmum.id));
+
+  // Public OPAC summary reflects the pulled changes
+  const summaryRes = await ctx.req('/opac/surveys/summary');
+  assert.equal(summaryRes.data.total_responses, 3);
+  assert.ok(summaryRes.data.role_breakdown.some((rb: any) => rb.respondent_role === 'Umum' && rb.total === 1));
+
+  // 4) Delete survey row directly in Google Sheet -> deleted in SIPUS on pull
+  gasStore.values.Survei_Kepuasan = (gasStore.values.Survei_Kepuasan || []).filter(
+    (r, idx) => idx === 0 || Number(r[0]) !== admId
+  );
+  const pullDelete = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(pullDelete.status, 200);
+  assert.equal(pullDelete.data.changed, true);
+
+  const litAfterSheetDel = await ctx.req('/literacy/all', { token: adminToken });
+  assert.equal(litAfterSheetDel.data.surveys.some((s: any) => s.id === admId), false);
+  assert.equal(litAfterSheetDel.data.surveys.length, 2);
+
+  // 5) Delete survey in SIPUS Admin -> deleted in Survei_Kepuasan Sheet
+  const delApi = await ctx.req(`/literacy/surveys/${pubId}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(delApi.status, 200);
+  await new Promise((r) => setTimeout(r, 120));
+
+  assert.equal((gasStore.values.Survei_Kepuasan || []).some((r) => Number(r[0]) === pubId), false);
+  assert.equal((gasStore.values.Survei_Kepuasan || []).length, 2); // header + insertedUmum
+});
+
 
 
 

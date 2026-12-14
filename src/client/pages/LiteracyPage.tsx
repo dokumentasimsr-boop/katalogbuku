@@ -403,6 +403,7 @@ export function LiteracyPage() {
                   <option value="Siswa">Siswa</option>
                   <option value="Guru">Guru</option>
                   <option value="Staf">Staf</option>
+                  <option value="Umum">Umum</option>
                 </select>
               </div>
               <div>

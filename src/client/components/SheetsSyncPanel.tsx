@@ -54,6 +54,7 @@ const SHEET_TABS_GUIDE = [
   { tab: 'Inventaris_Sarana', desc: 'Kode aset, nama barang sarana, kategori, lokasi, kondisi, dan sumber dana.' },
   { tab: 'Literasi_Program', desc: 'Program kegiatan literasi, jadwal, fasilitator, jumlah peserta, evaluasi.' },
   { tab: 'Jurnal_Membaca', desc: 'Jurnal membaca/resensi siswa per judul buku dan kelas.' },
+  { tab: 'Survei_Kepuasan', desc: 'Data responden survei kepuasan pemustaka F-06 (tanggal, peran responden, 4 skor indikator 1–4, dan saran perbaikan).' },
   { tab: 'Administrasi_SOP', desc: 'Dokumen administrasi surat, notulen, program kerja, SOP, dan berita acara.' },
   { tab: 'Stock_Opname', desc: 'Daftar sesi stock opname berdasarkan Rak, DDC, atau Seluruh Koleksi beserta rekap ringkas.' },
   { tab: 'Rekap_Stock_Opname', desc: 'Rekapitulasi 6 baris status koleksi hasil stock opname (persentase & jumlah eksemplar).' },
@@ -807,10 +808,10 @@ export function SheetsSyncPanel({
         </div>
       )}
 
-      {/* Reference Table: 17 Synced Tabs */}
+      {/* Reference Table: 18 Synced Tabs */}
       <div className="rounded-xl bg-white border border-slate-200 overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200">
-          <h3 className="text-sm font-bold text-slate-900">Struktur 17 Tab Sinkronisasi Dua Arah</h3>
+          <h3 className="text-sm font-bold text-slate-900">Struktur 18 Tab Sinkronisasi Dua Arah</h3>
           <p className="text-slate-500 mt-0.5">
             Jangan mengubah nama baris header (baris ke-1) dan kolom <span className="font-mono">id</span> agar
             pembaruan 2 arah tetap akurat. Baris baru tanpa <span className="font-mono">id</span> akan otomatis
@@ -845,7 +846,7 @@ export function SheetsSyncPanel({
         title="Hubungkan Spreadsheet Tanpa Login Gmail?"
         description={
           appsScriptMode === 'push'
-            ? 'SIPUS akan memverifikasi URL Apps Script, menulis 17 tab data SIPUS terkini ke Spreadsheet tersebut, dan mengaktifkan sinkronisasi otomatis 2 arah tanpa login Gmail.'
+            ? 'SIPUS akan memverifikasi URL Apps Script, menulis 18 tab data SIPUS terkini ke Spreadsheet tersebut, dan mengaktifkan sinkronisasi otomatis 2 arah tanpa login Gmail.'
             : 'SIPUS akan membaca isi Google Spreadsheet ke database aplikasi, menyelaraskan kolom ID, lalu mengaktifkan sinkronisasi otomatis 2 arah tanpa login Gmail.'
         }
         confirmLabel="Hubungkan & Aktifkan"
@@ -856,7 +857,7 @@ export function SheetsSyncPanel({
       <ConfirmModal
         open={confirmAction?.type === 'create'}
         title="Buat Google Spreadsheet Baru?"
-        description={`SIPUS akan membuat Spreadsheet baru berjudul "${newTitle}" di akun Google Anda, menuliskan 17 tab data perpustakaan terkini, dan mengaktifkan sinkronisasi otomatis real-time.`}
+        description={`SIPUS akan membuat Spreadsheet baru berjudul "${newTitle}" di akun Google Anda, menuliskan 18 tab data perpustakaan terkini, dan mengaktifkan sinkronisasi otomatis real-time.`}
         confirmLabel="Buat & Sinkronkan"
         onConfirm={executeConfirmedAction}
         onCancel={() => setConfirmAction(null)}
@@ -878,7 +879,7 @@ export function SheetsSyncPanel({
       <ConfirmModal
         open={confirmAction?.type === 'push'}
         title="Timpa Isi Tab Spreadsheet dengan Data SIPUS?"
-        description="Seluruh 17 tab SIPUS di Google Spreadsheet terhubung akan ditulis ulang sesuai data terbaru di aplikasi SIPUS. Tab lain di luar 17 tab SIPUS tidak disentuh."
+        description="Seluruh 18 tab SIPUS di Google Spreadsheet terhubung akan ditulis ulang sesuai data terbaru di aplikasi SIPUS. Tab lain di luar 18 tab SIPUS tidak disentuh."
         confirmLabel="Kirim Sekarang"
         onConfirm={executeConfirmedAction}
         onCancel={() => setConfirmAction(null)}

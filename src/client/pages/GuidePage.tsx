@@ -45,7 +45,7 @@ export function GuidePage() {
 [stock_opnames] 1──N [stock_opname_items] (F-09)
 [admin_documents] (SOP, Program Kerja, Surat, F-01..F-10)
 
-Google Sheets (17 Tab Terstruktur) <==[Push Otomatis + Pull Real-Time]==> SQLite WAL`}
+Google Sheets (18 Tab Terstruktur) <==[Push Otomatis + Pull Real-Time]==> SQLite WAL`}
         </pre>
       </section>
 
@@ -55,7 +55,7 @@ Google Sheets (17 Tab Terstruktur) <==[Push Otomatis + Pull Real-Time]==> SQLite
           <li>Super Admin menyelesaikan Setup Awal akun (tanpa kata sandi bawaan) lalu mengatur profil sekolah, kelas, rak, kategori, aturan sirkulasi, dan akun petugas.</li>
           <li>Kepala Perpustakaan / Super Admin menautkan Google Spreadsheet melalui menu <strong>Pengaturan &amp; Audit → Sinkronisasi Spreadsheet</strong> (buat baru atau hubungkan yang sudah ada).</li>
           <li>Petugas memasukkan atau mengimpor koleksi bibliografis dan eksemplar (template XLSX/CSV tetap tersedia), serta mendaftarkan anggota dengan data minimal.</li>
-          <li>Setiap transaksi atau input di website otomatis dikirim ke 17 tab Google Spreadsheet; sebaliknya, edit langsung pada tab Spreadsheet otomatis diperbarui ke halaman website terkait.</li>
+          <li>Setiap transaksi atau input di website otomatis dikirim ke 18 tab Google Spreadsheet; sebaliknya, edit langsung pada tab Spreadsheet otomatis diperbarui ke halaman website terkait.</li>
           <li>Siswa, guru, dan pemustaka mengakses halaman publik OPAC untuk mencari ketersediaan buku, mengisi Jurnal Membaca/Resensi (F-07), dan mengisi Survei Kepuasan Pemustaka (F-06) tanpa perlu login dan tanpa membuka data pribadi anggota lain.</li>
           <li>Petugas memproses peminjaman, pengembalian, perpanjangan, antrean reservasi, kunjungan, inventaris, literasi, dokumen administrasi, serta stock opname berkala.</li>
           <li>Kepala Perpustakaan dan Kepala Sekolah meninjau dashboard, laporan agregat, validasi laporan, serta backup terverifikasi.</li>

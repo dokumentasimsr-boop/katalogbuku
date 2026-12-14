@@ -21,6 +21,7 @@ export const SIPUS_SHEET_TABS = [
   'Inventaris_Sarana',
   'Literasi_Program',
   'Jurnal_Membaca',
+  'Survei_Kepuasan',
   'Administrasi_SOP',
   'Stock_Opname',
   'Rekap_Stock_Opname',
@@ -141,6 +142,16 @@ const TAB_HEADERS: Record<SipusTabName, string[]> = {
     'summary',
     'key_lesson',
     'recommendation',
+  ],
+  Survei_Kepuasan: [
+    'id',
+    'survey_date',
+    'respondent_role',
+    'ease_finding_books',
+    'staff_friendliness',
+    'room_comfort',
+    'collection_availability',
+    'suggestion',
   ],
   Administrasi_SOP: [
     'id',
@@ -601,6 +612,7 @@ function buildExportPayloads(db: DatabaseSync): Record<SipusTabName, Array<Array
     .all() as Array<Record<string, any>>;
   const programs = db.prepare('SELECT * FROM literacy_programs ORDER BY id ASC').all() as Array<Record<string, any>>;
   const journals = db.prepare('SELECT * FROM reading_journals ORDER BY id ASC').all() as Array<Record<string, any>>;
+  const surveys = db.prepare('SELECT * FROM satisfaction_surveys ORDER BY id ASC').all() as Array<Record<string, any>>;
   const docs = db.prepare('SELECT * FROM admin_documents ORDER BY id ASC').all() as Array<Record<string, any>>;
   const financeEntries = db.prepare('SELECT * FROM library_finance_entries ORDER BY id ASC').all() as Array<Record<string, any>>;
 
@@ -978,6 +990,19 @@ function buildExportPayloads(db: DatabaseSync): Record<SipusTabName, Array<Array
         j.recommendation || '',
       ]),
     ],
+    Survei_Kepuasan: [
+      TAB_HEADERS.Survei_Kepuasan,
+      ...surveys.map((sv) => [
+        sv.id,
+        sv.survey_date || '',
+        sv.respondent_role || 'Siswa',
+        sv.ease_finding_books ?? 4,
+        sv.staff_friendliness ?? 4,
+        sv.room_comfort ?? 4,
+        sv.collection_availability ?? 4,
+        sv.suggestion || '',
+      ]),
+    ],
     Administrasi_SOP: [
       TAB_HEADERS.Administrasi_SOP,
       ...docs.map((d) => [
@@ -1191,6 +1216,7 @@ var SIPUS_TAB_NAMES = [
   'Inventaris_Sarana',
   'Literasi_Program',
   'Jurnal_Membaca',
+  'Survei_Kepuasan',
   'Administrasi_SOP',
   'Stock_Opname',
   'Rekap_Stock_Opname',
@@ -1253,6 +1279,13 @@ function getColumnOptionsByHeader_(tabName, headerName) {
   if (t === 'sirkulasi' && h === 'status') return ['DIPINJAM', 'KEMBALI', 'TERLAMBAT', 'HILANG', 'RUSAK', 'SELESAI_GANTI'];
   if (t === 'kunjungan' && h === 'visit_type') return ['INDIVIDU', 'ROMBONGAN'];
   if (t === 'literasi_program' && h === 'status') return ['DIRENCANAKAN', 'BERJALAN', 'SELESAI'];
+  if (t === 'survei_kepuasan' && h === 'respondent_role') return ['Siswa', 'Guru', 'Staf', 'Umum'];
+  if (
+    t === 'survei_kepuasan' &&
+    (h === 'ease_finding_books' || h === 'staff_friendliness' || h === 'room_comfort' || h === 'collection_availability')
+  ) {
+    return ['4', '3', '2', '1'];
+  }
   if (t === 'administrasi_sop' && h === 'status') return ['DRAFT', 'DIAJUKAN', 'DISETUJUI', 'ARSIP'];
   if (t === 'stock_opname' && h === 'scope_type') return ['ALL', 'RAK', 'DDC'];
   if (t === 'stock_opname' && h === 'status') return ['BERJALAN', 'MENUNGGU_PENGESAHAN', 'DISAHKAN'];
@@ -2268,6 +2301,7 @@ async function pullTargetUnlocked(
   const presentAssetIds = new Set<number>();
   const presentProgramIds = new Set<number>();
   const presentJournalIds = new Set<number>();
+  const presentSurveyIds = new Set<number>();
   const presentVisitIds = new Set<number>();
   const presentAdminDocIds = new Set<number>();
   const presentFinanceIds = new Set<number>();
@@ -3094,6 +3128,84 @@ async function pullTargetUnlocked(
       }
     }
 
+    // 9b. Survei_Kepuasan (F-06 Survei Kepuasan Pemustaka)
+    const parseSurveyScoreCell = (val: unknown, fallback = 3): number => {
+      const s = String(val ?? '').trim();
+      const lead = s.match(/^([1-4])(?:\b|\s|\()/);
+      if (lead) return Number(lead[1]);
+      const n = Number(s);
+      if (Number.isFinite(n) && n >= 1 && n <= 4) return Math.round(n);
+      return fallback;
+    };
+
+    for (const row of sheetMap.Survei_Kepuasan || []) {
+      const hasAnyValue = Boolean(
+        cleanStr(row.survey_date, 20) ||
+          cleanStr(row.respondent_role, 50) ||
+          cleanStr(row.ease_finding_books, 20) ||
+          cleanStr(row.staff_friendliness, 20) ||
+          cleanStr(row.room_comfort, 20) ||
+          cleanStr(row.collection_availability, 20) ||
+          cleanStr(row.suggestion, 600)
+      );
+      if (!hasAnyValue) continue;
+
+      const idNum = Number(row.id);
+      if (Number.isInteger(idNum) && idNum > 0) {
+        if (locallyDeleted.Survei_Kepuasan.has(String(idNum))) continue;
+        presentSurveyIds.add(idNum);
+        if (locallyEdited.Survei_Kepuasan.has(String(idNum))) continue;
+      }
+
+      const surveyDate = normalizeSheetDate(row.survey_date, new Date().toISOString().slice(0, 10));
+      const respondentRole = cleanStr(row.respondent_role, 50) || 'Siswa';
+      const easeFinding = parseSurveyScoreCell(row.ease_finding_books, 3);
+      const staffFriendly = parseSurveyScoreCell(row.staff_friendliness, 3);
+      const roomComfort = parseSurveyScoreCell(row.room_comfort, 3);
+      const collectionAvail = parseSurveyScoreCell(row.collection_availability, 3);
+      const suggestion = cleanStr(row.suggestion, 600);
+
+      const existing =
+        Number.isInteger(idNum) && idNum > 0
+          ? (db.prepare('SELECT * FROM satisfaction_surveys WHERE id = ?').get(idNum) as Record<string, any> | undefined)
+          : undefined;
+      if (existing) {
+        presentSurveyIds.add(Number(existing.id));
+        const changed =
+          (existing.survey_date || '') !== surveyDate ||
+          (existing.respondent_role || 'Siswa') !== respondentRole ||
+          Number(existing.ease_finding_books) !== easeFinding ||
+          Number(existing.staff_friendliness) !== staffFriendly ||
+          Number(existing.room_comfort) !== roomComfort ||
+          Number(existing.collection_availability) !== collectionAvail ||
+          (existing.suggestion || '') !== suggestion;
+        if (changed) {
+          db.prepare(
+            `UPDATE satisfaction_surveys
+             SET survey_date = ?, respondent_role = ?, ease_finding_books = ?, staff_friendliness = ?, room_comfort = ?, collection_availability = ?, suggestion = ?
+             WHERE id = ?`
+          ).run(surveyDate, respondentRole, easeFinding, staffFriendly, roomComfort, collectionAvail, suggestion, existing.id);
+          updatedCount++;
+        }
+      } else if (Number.isInteger(idNum) && idNum > 0) {
+        db.prepare(
+          `INSERT INTO satisfaction_surveys (id, survey_date, respondent_role, ease_finding_books, staff_friendliness, room_comfort, collection_availability, suggestion)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(idNum, surveyDate, respondentRole, easeFinding, staffFriendly, roomComfort, collectionAvail, suggestion);
+        presentSurveyIds.add(idNum);
+        insertedCount++;
+      } else {
+        const svIns = db
+          .prepare(
+            `INSERT INTO satisfaction_surveys (survey_date, respondent_role, ease_finding_books, staff_friendliness, room_comfort, collection_availability, suggestion)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(surveyDate, respondentRole, easeFinding, staffFriendly, roomComfort, collectionAvail, suggestion);
+        presentSurveyIds.add(Number(svIns.lastInsertRowid));
+        insertedCount++;
+      }
+    }
+
     // 10. Kunjungan (edit existing & insert new)
     const kunjunganHeaderRow = (rangeLookup.get('kunjungan')?.[0] || []).map((h) =>
       String(h ?? '').trim().toLowerCase()
@@ -3527,6 +3639,15 @@ async function pullTargetUnlocked(
       for (const r of db.prepare('SELECT id FROM reading_journals').all() as Array<{ id: number }>) {
         if (!presentJournalIds.has(r.id) && shouldDeleteMissingKey('Jurnal_Membaca', String(r.id))) {
           db.prepare('DELETE FROM reading_journals WHERE id = ?').run(r.id);
+          deletedCount++;
+        }
+      }
+    }
+
+    if (validHeaderTabs.has('Survei_Kepuasan')) {
+      for (const r of db.prepare('SELECT id FROM satisfaction_surveys').all() as Array<{ id: number }>) {
+        if (!presentSurveyIds.has(r.id) && shouldDeleteMissingKey('Survei_Kepuasan', String(r.id))) {
+          db.prepare('DELETE FROM satisfaction_surveys WHERE id = ?').run(r.id);
           deletedCount++;
         }
       }
