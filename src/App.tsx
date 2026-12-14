@@ -204,9 +204,7 @@ function SipusRoot() {
       if (!sheetsStatus.connected || !sheetsStatus.autoSync) return;
       if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
       if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
-      mutationTimerRef.current = window.setTimeout(() => {
-        void runAutoTwoWaySync(false);
-      }, 200);
+      void runAutoTwoWaySync(false);
     };
 
     window.addEventListener('sipus:mutation-completed', onMutationCompleted);
@@ -223,7 +221,7 @@ function SipusRoot() {
     runAutoTwoWaySync,
   ]);
 
-  // Real-time two-way auto-sync: runs immediately when ready, every 3.5s when visible, and on window focus
+  // Real-time two-way auto-sync: runs immediately when ready, every 1s when visible, and on window focus
   useEffect(() => {
     if (!user) return;
     const isOperator = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
@@ -237,7 +235,7 @@ function SipusRoot() {
         if (document.visibilityState === 'visible') {
           void runAutoTwoWaySync(false);
         }
-      }, 1500);
+      }, 1000);
 
       const onFocusOrVisible = () => {
         if (document.visibilityState === 'visible') {

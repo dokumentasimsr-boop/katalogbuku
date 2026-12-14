@@ -3,6 +3,24 @@ import type { DatabaseSync } from 'node:sqlite';
 import { writeAuditLog } from '../audit.ts';
 import { type AuthenticatedRequest, cleanStr, getClientIp } from '../security.ts';
 import { executeBorrowTransaction } from './circulation.ts';
+import { syncSheetsForPublicViewIfNeeded } from '../sheetsSync.ts';
+
+async function maybeSyncPublicOpac(db: DatabaseSync, req: express.Request): Promise<void> {
+  const syncParam = String(req.query.sync || '').trim().toLowerCase();
+  if (syncParam !== '1' && syncParam !== 'true' && syncParam !== 'force') return;
+  const minIntervalMs = syncParam === 'force' ? 0 : 800;
+  const syncPromise = syncSheetsForPublicViewIfNeeded(db, minIntervalMs);
+  const requestContext = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[
+    Symbol.for('@vercel/request-context')
+  ]?.get?.();
+  if (typeof requestContext?.waitUntil === 'function') {
+    requestContext.waitUntil(syncPromise);
+  }
+  await Promise.race([
+    syncPromise,
+    new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+  ]);
+}
 
 const PUBLIC_WINDOW_MS = 10 * 60 * 1000;
 const PUBLIC_MAX_SUBMISSIONS = 60;
@@ -127,7 +145,8 @@ function getPublicVisitSummary(db: DatabaseSync) {
 export function createOpacRouter(db: DatabaseSync) {
   const router = express.Router();
 
-  router.get('/opac/profile', (_req, res) => {
+  router.get('/opac/profile', async (req, res) => {
+    await maybeSyncPublicOpac(db, req);
     const rows = db.prepare('SELECT key, value FROM library_settings').all() as Array<{ key: string; value: string }>;
     const settings: Record<string, string> = {};
     for (const r of rows) settings[r.key] = r.value;
@@ -359,7 +378,8 @@ export function createOpacRouter(db: DatabaseSync) {
   });
 
   // Publik: Survei Kepuasan Pemustaka (Formulir F-06)
-  router.get('/opac/surveys/summary', (_req, res) => {
+  router.get('/opac/surveys/summary', async (req, res) => {
+    await maybeSyncPublicOpac(db, req);
     res.json(getPublicSurveySummary(db));
   });
 

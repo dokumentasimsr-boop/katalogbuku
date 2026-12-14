@@ -4624,6 +4624,156 @@ test('Survei_Kepuasan Sheet: Two-Way Auto-Sync (Public OPAC, Admin Entry, Sheet 
   assert.equal((gasStore.values.Survei_Kepuasan || []).length, 2); // header + insertedUmum
 });
 
+test('Survei_Kepuasan Empty Sheet Syncs to 0 on Public OPAC & Handles 17->18 Tab Snapshot Upgrade Without Resurrecting Stale Rows', async (t) => {
+  const zlib = await import('node:zlib');
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-survey-zero-sync-test/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_survey_zero_001',
+    title: 'SIPUS Survey Zero Test',
+    values: {},
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const data = payload.data || {};
+    for (const [tab, rows] of Object.entries(data)) {
+      gasStore.values[tab] = rows as unknown[][];
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        triggersInstalled: true,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminzero', full_name: 'Admin Zero Survey', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Verify Code.gs uses 1-minute fallback trigger and tightened 1500ms cooldown for immediate sync
+  const tplRes = await ctx.req('/sheets/apps-script-template?appUrl=https://katalogbuku.vercel.app', {
+    token: adminToken,
+  });
+  assert.equal(tplRes.status, 200);
+  assert.ok(String(tplRes.data.scriptCode).includes('.everyMinutes(1)'));
+  assert.ok(String(tplRes.data.scriptCode).includes('< 1500'));
+
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push', appUrl: 'https://katalogbuku.vercel.app' },
+  });
+  assert.equal(conn.status, 200);
+
+  // Simulate legacy 17-tab snapshot where Survei_Kepuasan was not yet tracked in baseSnapshot
+  // while SQLite contains stale survey rows, yet Google Sheets Survei_Kepuasan tab is empty (header only).
+  const today = new Date().toISOString().slice(0, 10);
+  ctx.db
+    .prepare(
+      `INSERT INTO satisfaction_surveys (id, survey_date, respondent_role, ease_finding_books, staff_friendliness, room_comfort, collection_availability, suggestion)
+       VALUES (1, ?, 'Siswa', 4, 4, 4, 4, 'Stale row 1'),
+              (2, ?, 'Guru', 3, 3, 3, 3, 'Stale row 2')`
+    )
+    .run(today, today);
+
+  const curSnapRaw = (
+    ctx.db.prepare("SELECT value FROM library_settings WHERE key = 'google_sheets_last_snapshot'").get() as {
+      value: string;
+    }
+  ).value;
+  const legacySnap = JSON.parse(zlib.gunzipSync(Buffer.from(curSnapRaw, 'base64')).toString('utf8'));
+  delete legacySnap.Survei_Kepuasan;
+  const legacySnapB64 = zlib.gzipSync(Buffer.from(JSON.stringify(legacySnap))).toString('base64');
+  ctx.db
+    .prepare("UPDATE library_settings SET value = ? WHERE key = 'google_sheets_last_snapshot'")
+    .run(legacySnapB64);
+  ctx.db.prepare("UPDATE library_settings SET value = 'legacy_hash_17_tabs' WHERE key = 'google_sheets_last_hash'").run();
+  ctx.db.prepare("UPDATE library_settings SET value = '0' WHERE key = 'google_sheets_dirty'").run();
+
+  // Keep Survei_Kepuasan header-only (0 filled rows) in the spreadsheet
+  gasStore.values.Survei_Kepuasan = [gasStore.values.Survei_Kepuasan[0]];
+
+  // Unauthenticated Public OPAC request with ?sync=force must sync immediately and yield 0
+  const profileZero = await ctx.req('/opac/profile?sync=force');
+  assert.equal(profileZero.status, 200);
+  assert.equal(profileZero.data.stats.total_surveys, 0);
+
+  const summaryZero = await ctx.req('/opac/surveys/summary?sync=force');
+  assert.equal(summaryZero.status, 200);
+  assert.equal(summaryZero.data.total_responses, 0);
+  assert.equal(summaryZero.data.overall_avg, 0);
+  assert.equal(summaryZero.data.avg_ease_finding_books, 0);
+  assert.equal(summaryZero.data.avg_staff_friendliness, 0);
+  assert.equal(summaryZero.data.avg_room_comfort, 0);
+  assert.equal(summaryZero.data.avg_collection_availability, 0);
+  assert.deepEqual(summaryZero.data.role_breakdown, []);
+  assert.equal((gasStore.values.Survei_Kepuasan || []).length, 1); // header only, stale rows NOT pushed back!
+
+  // Adding a row directly in the Sheet -> Public OPAC sees 1 immediately without admin login
+  gasStore.values.Survei_Kepuasan.push(['', today, 'Siswa', 4, 4, 4, 4, 'Mantap']);
+  const summaryOne = await ctx.req('/opac/surveys/summary?sync=force');
+  assert.equal(summaryOne.status, 200);
+  assert.equal(summaryOne.data.total_responses, 1);
+  assert.equal(summaryOne.data.overall_avg, 4);
+
+  // Clearing all data rows (plus leaving a blank whitespace row) -> Public OPAC returns 0 again
+  gasStore.values.Survei_Kepuasan = [
+    gasStore.values.Survei_Kepuasan[0],
+    ['', '', '', '', '', '', '', '   '],
+  ];
+  const profileCleared = await ctx.req('/opac/profile?sync=force');
+  assert.equal(profileCleared.status, 200);
+  assert.equal(profileCleared.data.stats.total_surveys, 0);
+
+  const summaryCleared = await ctx.req('/opac/surveys/summary?sync=force');
+  assert.equal(summaryCleared.status, 200);
+  assert.equal(summaryCleared.data.total_responses, 0);
+  assert.equal(summaryCleared.data.overall_avg, 0);
+});
+
+
 
 
 

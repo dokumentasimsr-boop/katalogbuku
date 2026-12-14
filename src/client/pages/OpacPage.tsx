@@ -273,9 +273,11 @@ export function OpacPage({
 
   const borrowerInputRef = useRef<HTMLInputElement | null>(null);
   const lastPullSeqRef = useRef<number | null>(null);
+  const lastStatsSigRef = useRef<string | null>(null);
 
   const switchTab = (next: OpacTabKey) => {
     setActiveTab(next);
+    setSyncTick((t) => t + 1);
     if (!isEmbedded && typeof window !== 'undefined') {
       const hashMap: Record<OpacTabKey, string> = {
         katalog: '#opac',
@@ -311,7 +313,7 @@ export function OpacPage({
         total_visits?: number;
       };
       pullSeq?: number;
-    }>('/opac/profile')
+    }>('/opac/profile?sync=1')
       .then((res) => {
         const sortedClasses = sortSchoolClasses(res.classes || []);
         setProfile(res.profile);
@@ -320,6 +322,9 @@ export function OpacPage({
         setClasses(sortedClasses);
         setLiteracyPrograms(res.literacy_programs || []);
         setStats(res.stats);
+        if (res.stats) {
+          lastStatsSigRef.current = `${res.stats.total_titles}|${res.stats.available_copies}|${res.stats.total_journals ?? 0}|${res.stats.total_surveys ?? 0}|${res.stats.today_visits ?? 0}`;
+        }
         if (typeof res.pullSeq === 'number') {
           lastPullSeqRef.current = res.pullSeq;
         }
@@ -327,28 +332,54 @@ export function OpacPage({
       .catch(() => {});
   }, [syncTick]);
 
-  // Watch server background Google Sheets pullSeq even when viewing public OPAC without admin login
+  // Watch server Google Sheets sync even when viewing public OPAC without admin login
   useEffect(() => {
     if (isEmbedded) return;
     const checkBackgroundPull = () => {
       if (document.visibilityState !== 'visible') return;
-      apiRequest<{ pullSeq?: number }>('/opac/profile')
+      apiRequest<{
+        pullSeq?: number;
+        stats?: {
+          total_titles: number;
+          total_copies: number;
+          available_copies: number;
+          total_journals?: number;
+          total_surveys?: number;
+          today_visits?: number;
+          total_visits?: number;
+        };
+      }>('/opac/profile?sync=1')
         .then((res) => {
           const seq = Number(res.pullSeq || 0);
+          const nextStatsSig = res.stats
+            ? `${res.stats.total_titles}|${res.stats.available_copies}|${res.stats.total_journals ?? 0}|${res.stats.total_surveys ?? 0}|${res.stats.today_visits ?? 0}`
+            : null;
+          const statsChanged = Boolean(
+            nextStatsSig && lastStatsSigRef.current !== null && nextStatsSig !== lastStatsSigRef.current
+          );
+          if (res.stats && statsChanged) {
+            setStats(res.stats);
+          }
+          if (nextStatsSig) {
+            lastStatsSigRef.current = nextStatsSig;
+          }
           if (lastPullSeqRef.current === null) {
             lastPullSeqRef.current = seq;
-          } else if (seq > lastPullSeqRef.current) {
+            if (statsChanged) setSyncTick((t) => t + 1);
+          } else if (seq > lastPullSeqRef.current || statsChanged) {
             lastPullSeqRef.current = seq;
             setSyncTick((t) => t + 1);
           }
         })
         .catch(() => {});
     };
-    const timer = window.setInterval(checkBackgroundPull, 2000);
+    const timer = window.setInterval(checkBackgroundPull, 1200);
     window.addEventListener('focus', checkBackgroundPull);
+    document.addEventListener('visibilitychange', checkBackgroundPull);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('focus', checkBackgroundPull);
+      document.removeEventListener('visibilitychange', checkBackgroundPull);
     };
   }, [isEmbedded]);
 
@@ -387,7 +418,7 @@ export function OpacPage({
   useEffect(() => {
     let active = true;
     setLoadingSurveySummary(true);
-    apiRequest<PublicSurveySummary>('/opac/surveys/summary')
+    apiRequest<PublicSurveySummary>('/opac/surveys/summary?sync=1')
       .then((res) => {
         if (active) setSurveySummary(res);
       })

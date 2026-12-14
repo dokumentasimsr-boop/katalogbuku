@@ -1460,7 +1460,7 @@ function writeSipusPayloadToSheet_(payload) {
     };
   } finally {
     props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
-    cache.put('SIPUS_INTERNAL_WRITE', '1', 5);
+    cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
   }
 }
 
@@ -1641,7 +1641,7 @@ function isRecentInternalWrite_() {
   if (CacheService.getScriptCache().get('SIPUS_INTERNAL_WRITE') === '1') return true;
   var props = PropertiesService.getScriptProperties();
   var lastMs = Number(props.getProperty('SIPUS_LAST_INTERNAL_WRITE_MS') || '0') || 0;
-  return lastMs > 0 && (Date.now() - lastMs) < 4500;
+  return lastMs > 0 && (Date.now() - lastMs) < 1500;
 }
 
 function onSipusSheetEdit(e) {
@@ -1803,7 +1803,7 @@ function ensureSipusAutoTriggers_(forceRecreate) {
       ScriptApp.newTrigger('onSipusSheetChange').forSpreadsheet(ss).onChange().create();
     }
     if (forceRecreate || !hasTime) {
-      ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(5).create();
+      ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(1).create();
     }
     PropertiesService.getScriptProperties().setProperty('SIPUS_TRIGGERS_INSTALLED', '1');
     return { installed: true, error: '' };
@@ -1822,7 +1822,7 @@ function installSipusAutoTriggers() {
     if (res.installed) {
       ui.alert(
         'Trigger Auto-Sync Aktif',
-        'Trigger Edit, Perubahan Baris, dan Jadwal Berkala (5 menit) telah terpasang. Setiap perubahan akan langsung tersinkronisasi 2 arah dengan SIPUS.',
+        'Trigger Edit, Perubahan Baris, dan Jadwal Berkala (1 menit) telah terpasang. Setiap perubahan akan langsung tersinkronisasi 2 arah dengan SIPUS.',
         ui.ButtonSet.OK
       );
     } else {
@@ -2184,17 +2184,24 @@ function buildLocalDiffKeySets(
   added: Record<SipusTabName, Set<string>>;
   deleted: Record<SipusTabName, Set<string>>;
   baseKeys: Record<SipusTabName, Set<string>>;
+  missingTabsInBase: Set<SipusTabName>;
 } {
   const edited = {} as Record<SipusTabName, Set<string>>;
   const added = {} as Record<SipusTabName, Set<string>>;
   const deleted = {} as Record<SipusTabName, Set<string>>;
   const baseKeys = {} as Record<SipusTabName, Set<string>>;
+  const missingTabsInBase = new Set<SipusTabName>();
   for (const tab of SIPUS_SHEET_TABS) {
     edited[tab] = new Set<string>();
     added[tab] = new Set<string>();
     deleted[tab] = new Set<string>();
     baseKeys[tab] = new Set<string>();
     if (!baseSnapshot) continue;
+    const hasTabInBase = Object.prototype.hasOwnProperty.call(baseSnapshot, tab);
+    if (!hasTabInBase) {
+      missingTabsInBase.add(tab);
+      continue;
+    }
     const baseRows = baseSnapshot[tab] || [];
     const baseMap = new Map<string, string>();
     for (let i = 1; i < baseRows.length; i++) {
@@ -2224,7 +2231,7 @@ function buildLocalDiffKeySets(
       }
     }
   }
-  return { edited, added, deleted, baseKeys };
+  return { edited, added, deleted, baseKeys, missingTabsInBase };
 }
 
 async function pullTargetUnlocked(
@@ -2245,8 +2252,14 @@ async function pullTargetUnlocked(
   const valueRanges: Array<{ range: string; values?: unknown[][] }> = batchRes.valueRanges || [];
   const rawHash = computeNormalizedSheetHashFromValueRanges(valueRanges);
 
+  const dirtyFlag = getSettingValue(db, 'google_sheets_dirty') === '1';
+  const hasMissingTabInBase = Boolean(
+    options?.baseSnapshot &&
+      SIPUS_SHEET_TABS.some((t) => !Object.prototype.hasOwnProperty.call(options.baseSnapshot, t))
+  );
+
   const lastPullHash = getSettingValue(db, 'google_sheets_last_pull_hash');
-  if (lastPullHash === rawHash) {
+  if (lastPullHash === rawHash && !(hasMissingTabInBase && !dirtyFlag)) {
     setSettingValue(db, 'google_sheets_last_error', '');
     return { changed: false, updatedCount: 0, insertedCount: 0, deletedCount: 0, syncedAt: new Date().toISOString() };
   }
@@ -2281,6 +2294,7 @@ async function pullTargetUnlocked(
 
   const shouldDeleteMissingKey = (tab: SipusTabName, key: string): boolean => {
     if (!validHeaderTabs.has(tab)) return false;
+    if (localDiff.missingTabsInBase.has(tab) && !dirtyFlag) return true;
     if (localDiff.added[tab].has(key) || localDiff.edited[tab].has(key)) return false;
     if (options?.baseSnapshot) {
       if (localDiff.baseKeys[tab].has(key)) return true;
@@ -4043,6 +4057,42 @@ async function runConflictSafeAutoSyncUnlocked(
   // Re-evaluate local pending mutations AFTER remote fetch completes so mutations committed
   // during the network request are never overwritten or treated as sheet deletions.
   const localChanged = hasPendingLocalChanges(db);
+  const dirtyFlag = getSettingValue(db, 'google_sheets_dirty') === '1';
+  const baseSnapshot = loadSyncedSnapshot(db);
+  const hasUpgradeNewTabs = Boolean(
+    baseSnapshot && SIPUS_SHEET_TABS.some((t) => !Object.prototype.hasOwnProperty.call(baseSnapshot, t))
+  );
+
+  if (hasUpgradeNewTabs && !dirtyFlag) {
+    const currentLocalPayloads = buildExportPayloads(db);
+    const pullRes = await pullTargetUnlocked(db, target, actorUsername, {
+      preFetchedBatch: batchRes,
+      baseSnapshot,
+      currentLocalPayloads,
+      hasPendingLocal: localChanged,
+    });
+    if (hasPendingLocalChanges(db)) {
+      const pushRes = await pushTargetUnlocked(db, target);
+      return {
+        mode: 'push',
+        pushed: true,
+        changed: pullRes.changed,
+        updatedCount: pullRes.updatedCount,
+        insertedCount: pullRes.insertedCount,
+        deletedCount: pullRes.deletedCount,
+        syncedAt: pushRes.syncedAt,
+      };
+    }
+    return {
+      mode: 'pull',
+      pushed: false,
+      changed: pullRes.changed,
+      updatedCount: pullRes.updatedCount,
+      insertedCount: pullRes.insertedCount,
+      deletedCount: pullRes.deletedCount,
+      syncedAt: pullRes.syncedAt,
+    };
+  }
 
   if (localChanged && !sheetChanged) {
     const pushRes = await pushTargetUnlocked(db, target);
@@ -4058,7 +4108,6 @@ async function runConflictSafeAutoSyncUnlocked(
   }
 
   if (localChanged && sheetChanged) {
-    const baseSnapshot = loadSyncedSnapshot(db);
     const currentLocalPayloads = buildExportPayloads(db);
     const pullRes = await pullTargetUnlocked(db, target, actorUsername, {
       preFetchedBatch: batchRes,
@@ -4092,7 +4141,6 @@ async function runConflictSafeAutoSyncUnlocked(
     };
   }
 
-  const baseSnapshot = loadSyncedSnapshot(db);
   const pullRes = await pullTargetUnlocked(db, target, actorUsername, {
     preFetchedBatch: batchRes,
     baseSnapshot,
@@ -4359,7 +4407,56 @@ export async function setAppsScriptAutoSyncRemote(
   }
 }
 
-export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 1500) {
+const publicSyncLastAttempt = new Map<string, number>();
+const publicSyncInFlight = new Map<string, Promise<boolean>>();
+
+export async function syncSheetsForPublicViewIfNeeded(
+  db: DatabaseSync,
+  minIntervalMs = 800
+): Promise<boolean> {
+  const status = getSheetsIntegrationStatus(db);
+  if (!status.connected || !status.autoSync || status.requiresGoogleLogin) {
+    return false;
+  }
+  if (status.mode !== 'apps_script' && status.mode !== 'service_account') {
+    return false;
+  }
+  const hasUsers = (db.prepare('SELECT COUNT(*) as cnt FROM users').get() as { cnt: number }).cnt > 0;
+  if (!hasUsers) return false;
+
+  const key = status.spreadsheetId || status.appsScriptUrl || 'default';
+  const existing = publicSyncInFlight.get(key);
+  if (existing) {
+    return existing;
+  }
+
+  const now = Date.now();
+  const lastAt = publicSyncLastAttempt.get(key) || 0;
+  if (minIntervalMs > 0 && now - lastAt < minIntervalMs) {
+    return false;
+  }
+  publicSyncLastAttempt.set(key, now);
+
+  const task = syncAutoWithSheetsAuto(db, 'opac-auto-sync')
+    .then((res) => Boolean(res.changed || res.pushed))
+    .catch((err) => {
+      const msg = err instanceof Error ? err.message : 'Sinkronisasi OPAC gagal.';
+      try {
+        setSettingValue(db, 'google_sheets_last_error', msg.slice(0, 300), 'opac-auto-sync');
+      } catch {
+        // Ignore if db is closed
+      }
+      return false;
+    })
+    .finally(() => {
+      publicSyncInFlight.delete(key);
+    });
+
+  publicSyncInFlight.set(key, task);
+  return task;
+}
+
+export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 1200) {
   let inFlight = false;
   const runTick = async () => {
     if (inFlight) return;
@@ -4385,12 +4482,12 @@ export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 1500) {
 
   const bootTimer = setTimeout(() => {
     void runTick();
-  }, 250);
+  }, 150);
   bootTimer.unref();
 
   const timer = setInterval(() => {
     void runTick();
-  }, Math.max(1000, intervalMs));
+  }, Math.max(800, intervalMs));
   timer.unref();
   return timer;
 }
