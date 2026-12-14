@@ -57,6 +57,7 @@ function SipusRoot() {
   const pendingSyncRef = useRef(false);
   const mutationTimerRef = useRef<number | null>(null);
   const lastPullSeqRef = useRef<number | null>(null);
+  const wasTimedPausedRef = useRef(false);
 
   const refreshProfileBranding = useCallback(() => {
     apiRequest<{ profile: { nama_perpustakaan: string; logo_data_url: string } }>('/opac/profile')
@@ -109,7 +110,13 @@ function SipusRoot() {
   useEffect(() => {
     if (!user) return;
     refreshSheetsStatus();
-    const onStatusChanged = () => refreshSheetsStatus();
+    const onStatusChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ manualResume?: boolean }>)?.detail;
+      if (detail?.manualResume) {
+        wasTimedPausedRef.current = false;
+      }
+      refreshSheetsStatus();
+    };
     window.addEventListener('sipus:sheets-status-changed', onStatusChanged);
     return () => window.removeEventListener('sipus:sheets-status-changed', onStatusChanged);
   }, [user, refreshSheetsStatus]);
@@ -268,6 +275,40 @@ function SipusRoot() {
     sheetsStatus.requiresGoogleLogin,
     runAutoTwoWaySync,
     refreshSheetsStatus,
+  ]);
+
+  // Watch timed auto-sync pause expiration so it resumes & syncs automatically as soon as the timer finishes
+  useEffect(() => {
+    if (!user || !sheetsStatus.connected) return;
+    if (!sheetsStatus.autoSync && sheetsStatus.autoSyncPausedUntil) {
+      wasTimedPausedRef.current = true;
+      const targetMs = Date.parse(sheetsStatus.autoSyncPausedUntil);
+      const delayMs = Number.isFinite(targetMs) ? Math.max(300, targetMs - Date.now() + 300) : 5000;
+      const expiryTimer = window.setTimeout(() => {
+        refreshSheetsStatus();
+      }, delayMs);
+      const pollTimer = window.setInterval(() => {
+        if (document.visibilityState === 'visible') {
+          refreshSheetsStatus();
+        }
+      }, 5000);
+      return () => {
+        window.clearTimeout(expiryTimer);
+        window.clearInterval(pollTimer);
+      };
+    }
+
+    if (wasTimedPausedRef.current && sheetsStatus.autoSync) {
+      wasTimedPausedRef.current = false;
+      showToast('Durasi jeda Auto-Sync berakhir — sinkronisasi otomatis ke Google Spreadsheet kembali aktif.');
+    }
+  }, [
+    user,
+    sheetsStatus.connected,
+    sheetsStatus.autoSync,
+    sheetsStatus.autoSyncPausedUntil,
+    refreshSheetsStatus,
+    showToast,
   ]);
 
   const handleQuickGoogleSignIn = async () => {

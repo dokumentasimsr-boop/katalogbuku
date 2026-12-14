@@ -16,7 +16,9 @@ import {
   pushDatabaseToSheets,
   pushDatabaseToSheetsAuto,
   resolveSyncTarget,
+  resumeAndSyncAfterStockOpname,
   setAppsScriptAutoSyncRemote,
+  setAutoSyncPauseState,
   syncAutoWithSheetsAuto,
 } from '../sheetsSync.ts';
 import {
@@ -294,6 +296,9 @@ export function createSheetsRouter(db: DatabaseSync) {
         upsertSetting(db, 'google_spreadsheet_url', created.spreadsheetUrl, req.user!.username);
         upsertSetting(db, 'google_spreadsheet_title', created.title, req.user!.username);
         upsertSetting(db, 'google_sheets_auto_sync', '1', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_paused_until', '', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_pause_reason', '', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_pause_minutes', '', req.user!.username);
 
         const pushRes = await pushDatabaseToSheets(db, accessToken, created.spreadsheetId);
 
@@ -347,6 +352,9 @@ export function createSheetsRouter(db: DatabaseSync) {
         upsertSetting(db, 'google_spreadsheet_url', spreadsheetUrl, req.user!.username);
         upsertSetting(db, 'google_spreadsheet_title', meta.title, req.user!.username);
         upsertSetting(db, 'google_sheets_auto_sync', '1', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_paused_until', '', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_pause_reason', '', req.user!.username);
+        upsertSetting(db, 'google_sheets_auto_sync_pause_minutes', '', req.user!.username);
 
         let syncResult: Record<string, unknown>;
         if (initialMode === 'pull') {
@@ -382,24 +390,55 @@ export function createSheetsRouter(db: DatabaseSync) {
   router.post(
     '/sheets/auto-sync',
     requireAuth,
-    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
+    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
     async (req: AuthenticatedRequest, res) => {
       const enabled = Boolean(req.body?.enabled);
-      upsertSetting(db, 'google_sheets_auto_sync', enabled ? '1' : '0', req.user!.username);
-      await Promise.race([
-        setAppsScriptAutoSyncRemote(db, enabled, req.user!.username),
-        new Promise((resolve) => setTimeout(resolve, 2000)),
-      ]);
+      const rawMinutes = req.body?.durationMinutes;
+      const durationMinutes =
+        !enabled && rawMinutes !== undefined && rawMinutes !== null && rawMinutes !== ''
+          ? Number(rawMinutes)
+          : undefined;
+      if (durationMinutes !== undefined && (!Number.isFinite(durationMinutes) || durationMinutes <= 0 || durationMinutes > 240)) {
+        return res.status(400).json({ error: 'Durasi jeda Auto-Sync harus antara 1 sampai 240 menit.' });
+      }
+      const reason = cleanStr(req.body?.reason, 50) || (durationMinutes ? 'stock_opname' : 'manual');
+      const syncNow = Boolean(req.body?.syncNow);
+      const googleToken = extractGoogleToken(req);
+
+      let status;
+      let sheetsSync: Record<string, unknown> | undefined;
+
+      if (enabled && syncNow) {
+        const resumed = await resumeAndSyncAfterStockOpname(db, req.user!.username, googleToken || undefined);
+        status = resumed.status;
+        sheetsSync = resumed.sheetsSync;
+      } else {
+        status = setAutoSyncPauseState(db, {
+          enabled,
+          durationMinutes,
+          reason,
+          actorUsername: req.user!.username,
+        });
+        await Promise.race([
+          setAppsScriptAutoSyncRemote(db, enabled, req.user!.username),
+          new Promise((resolve) => setTimeout(resolve, 2000)),
+        ]);
+        status = getSheetsIntegrationStatus(db);
+      }
+
       writeAuditLog(db, {
         userId: req.user!.id,
         username: req.user!.username,
         userRole: req.user!.role,
         action: 'SHEETS_AUTO_SYNC_UPDATED',
         entityType: 'GOOGLE_SHEETS',
-        detail: { enabled },
+        detail: { enabled, durationMinutes: durationMinutes ?? null, reason, syncNow },
         ipAddress: getClientIp(req),
       });
-      res.json({ autoSync: enabled, triggersInstalled: getSheetsIntegrationStatus(db).triggersInstalled });
+      res.json({
+        ...status,
+        ...(sheetsSync ? { sheetsSync } : {}),
+      });
     }
   );
 
@@ -415,6 +454,9 @@ export function createSheetsRouter(db: DatabaseSync) {
       upsertSetting(db, 'google_spreadsheet_url', '', req.user!.username);
       upsertSetting(db, 'google_spreadsheet_title', '', req.user!.username);
       upsertSetting(db, 'google_sheets_auto_sync', '0', req.user!.username);
+      upsertSetting(db, 'google_sheets_auto_sync_paused_until', '', req.user!.username);
+      upsertSetting(db, 'google_sheets_auto_sync_pause_reason', '', req.user!.username);
+      upsertSetting(db, 'google_sheets_auto_sync_pause_minutes', '', req.user!.username);
       upsertSetting(db, 'google_apps_script_triggers_ok', '0', req.user!.username);
       upsertSetting(db, 'google_sheets_last_hash', '', req.user!.username);
       upsertSetting(db, 'google_sheets_last_pull_hash', '', req.user!.username);

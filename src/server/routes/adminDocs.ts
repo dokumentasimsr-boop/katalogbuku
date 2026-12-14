@@ -14,6 +14,12 @@ import {
   recomputeOpnameTotals,
   VALID_OPNAME_FINDINGS,
 } from '../stockOpnameService.ts';
+import {
+  getSheetsIntegrationStatus,
+  resumeAndSyncAfterStockOpname,
+  setAppsScriptAutoSyncRemote,
+  setAutoSyncPauseState,
+} from '../sheetsSync.ts';
 
 const VALID_DOC_TYPES = [
   'SURAT_MASUK',
@@ -304,7 +310,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     '/stock-opnames',
     requireAuth,
     requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const opnameDate = cleanStr(req.body?.opname_date, 20) || new Date().toISOString().slice(0, 10);
       const rawScopeType = cleanStr(req.body?.scope_type, 20).toUpperCase();
       const scopeType: 'ALL' | 'RAK' | 'DDC' =
@@ -498,7 +504,23 @@ export function createAdminDocsRouter(db: DatabaseSync) {
         return { id: opnameId, opnameCode, scopeLabel, totals };
       });
 
-      res.status(201).json(result);
+      const pauseMinutesRaw = Number(req.body?.auto_sync_pause_minutes || 0);
+      let sheetsStatus = getSheetsIntegrationStatus(db);
+      if (sheetsStatus.connected && Number.isFinite(pauseMinutesRaw) && pauseMinutesRaw > 0) {
+        const clampedMins = Math.min(240, Math.max(1, Math.round(pauseMinutesRaw)));
+        sheetsStatus = setAutoSyncPauseState(db, {
+          enabled: false,
+          durationMinutes: clampedMins,
+          reason: 'stock_opname',
+          actorUsername: req.user!.username,
+        });
+        await Promise.race([
+          setAppsScriptAutoSyncRemote(db, false, req.user!.username),
+          new Promise<void>((resolve) => setTimeout(resolve, 1200)),
+        ]);
+      }
+
+      res.status(201).json({ ...result, sheetsStatus });
     }
   );
 
@@ -710,7 +732,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     '/stock-opnames/:id/finalize',
     requireAuth,
     requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
-    (req: AuthenticatedRequest, res) => {
+    async (req: AuthenticatedRequest, res) => {
       const opnameId = Number(req.params.id);
       const discrepancyNotes = cleanStr(req.body?.discrepancy_notes, 1000);
       const recommendations = cleanStr(req.body?.recommendations, 1000);
@@ -769,7 +791,18 @@ export function createAdminDocsRouter(db: DatabaseSync) {
         ipAddress: getClientIp(req),
       });
 
-      res.json({ ok: true });
+      const googleToken =
+        typeof req.headers['x-google-access-token'] === 'string'
+          ? req.headers['x-google-access-token'].trim()
+          : '';
+      const syncOutcome = await resumeAndSyncAfterStockOpname(db, req.user!.username, googleToken || undefined);
+      res.locals.sheetsAutoSyncHandled = true;
+
+      res.json({
+        ok: true,
+        sheetsSync: syncOutcome.sheetsSync,
+        sheetsStatus: syncOutcome.status,
+      });
     }
   );
 

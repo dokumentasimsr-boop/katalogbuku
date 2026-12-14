@@ -1875,6 +1875,101 @@ export async function resolveSyncTarget(
   return null;
 }
 
+export function resolveEffectiveAutoSyncPause(db: DatabaseSync): {
+  autoSyncEnabled: boolean;
+  isTimedPause: boolean;
+  pausedUntil: string;
+  remainingSeconds: number;
+  durationMinutes: number;
+  reason: string;
+  justExpired: boolean;
+} {
+  const autoSyncSetting = getSettingValue(db, 'google_sheets_auto_sync');
+  const pausedUntilRaw = getSettingValue(db, 'google_sheets_auto_sync_paused_until');
+  const reasonRaw = getSettingValue(db, 'google_sheets_auto_sync_pause_reason');
+  const minutesRaw = getSettingValue(db, 'google_sheets_auto_sync_pause_minutes');
+
+  if (pausedUntilRaw) {
+    const pausedUntilMs = Date.parse(pausedUntilRaw);
+    const now = Date.now();
+    if (Number.isFinite(pausedUntilMs) && pausedUntilMs > now) {
+      const remainingSeconds = Math.max(1, Math.ceil((pausedUntilMs - now) / 1000));
+      const durationMinutes = Number(minutesRaw || 0) || Math.max(1, Math.ceil(remainingSeconds / 60));
+      return {
+        autoSyncEnabled: false,
+        isTimedPause: true,
+        pausedUntil: new Date(pausedUntilMs).toISOString(),
+        remainingSeconds,
+        durationMinutes,
+        reason: reasonRaw || 'stock_opname',
+        justExpired: false,
+      };
+    }
+
+    // Timed pause expired -> automatically clear pause and re-enable auto-sync
+    setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', 'auto-resume');
+    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', 'auto-resume');
+    setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', 'auto-resume');
+    if (autoSyncSetting === '0') {
+      setSettingValue(db, 'google_sheets_auto_sync', '1', 'auto-resume');
+    }
+    return {
+      autoSyncEnabled: true,
+      isTimedPause: false,
+      pausedUntil: '',
+      remainingSeconds: 0,
+      durationMinutes: 0,
+      reason: '',
+      justExpired: true,
+    };
+  }
+
+  return {
+    autoSyncEnabled: autoSyncSetting !== '0',
+    isTimedPause: false,
+    pausedUntil: '',
+    remainingSeconds: 0,
+    durationMinutes: 0,
+    reason: autoSyncSetting === '0' ? reasonRaw || 'manual' : '',
+    justExpired: false,
+  };
+}
+
+export function setAutoSyncPauseState(
+  db: DatabaseSync,
+  options: {
+    enabled: boolean;
+    durationMinutes?: number | null;
+    reason?: string;
+    actorUsername: string;
+  }
+) {
+  const actor = options.actorUsername || 'system';
+  if (options.enabled) {
+    setSettingValue(db, 'google_sheets_auto_sync', '1', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actor);
+    return getSheetsIntegrationStatus(db);
+  }
+
+  const mins = Number(options.durationMinutes || 0);
+  if (Number.isFinite(mins) && mins > 0) {
+    const clampedMins = Math.min(240, Math.max(1, Math.round(mins)));
+    const pausedUntilIso = new Date(Date.now() + clampedMins * 60_000).toISOString();
+    setSettingValue(db, 'google_sheets_auto_sync', '1', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_paused_until', pausedUntilIso, actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', String(clampedMins), actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', cleanStr(options.reason, 50) || 'stock_opname', actor);
+  } else {
+    setSettingValue(db, 'google_sheets_auto_sync', '0', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actor);
+    setSettingValue(db, 'google_sheets_auto_sync_pause_reason', cleanStr(options.reason, 50) || 'manual', actor);
+  }
+  return getSheetsIntegrationStatus(db);
+}
+
 export function getSheetsIntegrationStatus(db: DatabaseSync) {
   const appsScriptUrl = getSettingValue(db, 'google_apps_script_url');
   const spreadsheetId = getSettingValue(db, 'google_spreadsheet_id');
@@ -1894,8 +1989,22 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
 
   const connected = mode !== 'none';
   const requiresGoogleLogin = mode === 'oauth';
-  const autoSyncSetting = getSettingValue(db, 'google_sheets_auto_sync');
-  const autoSync = connected ? autoSyncSetting !== '0' : false;
+  const pauseState = connected
+    ? resolveEffectiveAutoSyncPause(db)
+    : {
+        autoSyncEnabled: false,
+        isTimedPause: false,
+        pausedUntil: '',
+        remainingSeconds: 0,
+        durationMinutes: 0,
+        reason: '',
+        justExpired: false,
+      };
+  if (connected && pauseState.justExpired && mode === 'apps_script') {
+    void setAppsScriptAutoSyncRemote(db, true, 'auto-resume');
+  }
+
+  const autoSync = connected ? pauseState.autoSyncEnabled : false;
   const lastSyncAt = getSettingValue(db, 'google_sheets_last_sync_at');
   const lastError = getSettingValue(db, 'google_sheets_last_error');
   const pullSeq = Number(getSettingValue(db, 'google_sheets_pull_seq') || 0);
@@ -1913,6 +2022,11 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
     spreadsheetUrl,
     spreadsheetTitle,
     autoSync,
+    autoSyncPaused: connected && !autoSync,
+    autoSyncPausedUntil: pauseState.pausedUntil,
+    autoSyncPauseRemainingSeconds: pauseState.remainingSeconds,
+    autoSyncPauseDurationMinutes: pauseState.durationMinutes,
+    autoSyncPauseReason: pauseState.reason,
     triggersInstalled,
     lastSyncAt,
     lastError,
@@ -4323,6 +4437,9 @@ export async function connectAppsScriptBridge(
   setSettingValue(db, 'google_spreadsheet_url', spreadsheetUrl, actorUsername);
   setSettingValue(db, 'google_spreadsheet_title', title, actorUsername);
   setSettingValue(db, 'google_sheets_auto_sync', '1', actorUsername);
+  setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actorUsername);
+  setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', actorUsername);
+  setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actorUsername);
   setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
   setSettingValue(db, 'google_sheets_last_error', '', actorUsername);
 
@@ -4405,6 +4522,38 @@ export async function setAppsScriptAutoSyncRemote(
   } catch {
     // Best-effort sync of flag to GAS; database setting already updated
   }
+}
+
+export async function resumeAndSyncAfterStockOpname(
+  db: DatabaseSync,
+  actorUsername: string,
+  oauthAccessToken?: string
+) {
+  const preStatus = getSheetsIntegrationStatus(db);
+  setAutoSyncPauseState(db, {
+    enabled: true,
+    actorUsername,
+  });
+
+  if (!preStatus.connected) {
+    return {
+      status: getSheetsIntegrationStatus(db),
+      sheetsSync: { connected: false, synced: false, queued: false },
+    };
+  }
+
+  if (preStatus.mode === 'apps_script') {
+    await Promise.race([
+      setAppsScriptAutoSyncRemote(db, true, actorUsername),
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ]);
+  }
+
+  const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken);
+  return {
+    status: getSheetsIntegrationStatus(db),
+    sheetsSync,
+  };
 }
 
 const publicSyncLastAttempt = new Map<string, number>();

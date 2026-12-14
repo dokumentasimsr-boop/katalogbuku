@@ -4773,6 +4773,272 @@ test('Survei_Kepuasan Empty Sheet Syncs to 0 on Public OPAC & Handles 17->18 Tab
   assert.equal(summaryCleared.data.overall_avg, 0);
 });
 
+test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry & Auto-Sync on Completion/Finalize', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-so-pause-sync-test/exec';
+  let pushCallCount = 0;
+  let lastAutoSyncFlagFromGas: boolean | null = null;
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_so_pause_001',
+    title: 'SIPUS Stock Opname Pause Test',
+    values: {},
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'set_auto_sync') {
+      lastAutoSyncFlagFromGas = Boolean(payload.enabled);
+      return new Response(
+        JSON.stringify({ ok: true, autoSyncOnChange: lastAutoSyncFlagFromGas }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    pushCallCount += 1;
+    const data = payload.data || {};
+    for (const [tab, rows] of Object.entries(data)) {
+      gasStore.values[tab] = rows as unknown[][];
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        triggersInstalled: true,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  // 1) Setup Super Admin + Petugas user
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminsop', full_name: 'Kepala Perpus', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  const petugasCreate = await ctx.req('/users', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      username: 'petugas_so',
+      full_name: 'Petugas Pelaksana',
+      role: 'PETUGAS',
+      password: 'PasswordKuat123',
+    },
+  });
+  assert.equal(petugasCreate.status, 201);
+
+  const petugasLogin = await ctx.req('/auth/login', {
+    method: 'POST',
+    body: { username: 'petugas_so', password: 'PasswordKuat123' },
+  });
+  assert.equal(petugasLogin.status, 200);
+  const petugasToken = petugasLogin.data.token as string;
+
+  // Seed catalog items
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Sejarah Kebudayaan Islam',
+      author: 'Dr. Badri Yatim',
+      ddc_class: '297.9',
+      copies: [
+        { accession_number: 'PAUSE-SO-01', rack_id: rackId },
+        { accession_number: 'PAUSE-SO-02', rack_id: rackId },
+      ],
+    },
+  });
+
+  // Connect Apps Script
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+  assert.equal(conn.data.autoSync, true);
+
+  // 2) Verify all preset pause durations (5, 10, 15, 20, 30, 60 min) work including for PETUGAS role
+  for (const mins of [5, 10, 15, 20, 30, 60]) {
+    const pauseRes = await ctx.req('/sheets/auto-sync', {
+      method: 'POST',
+      token: petugasToken,
+      body: { enabled: false, durationMinutes: mins, reason: 'stock_opname' },
+    });
+    assert.equal(pauseRes.status, 200);
+    assert.equal(pauseRes.data.autoSync, false);
+    assert.equal(pauseRes.data.autoSyncPaused, true);
+    assert.equal(pauseRes.data.autoSyncPauseDurationMinutes, mins);
+    assert.ok(pauseRes.data.autoSyncPauseRemainingSeconds > (mins - 1) * 60);
+    assert.equal(lastAutoSyncFlagFromGas, false);
+  }
+
+  // Invalid pause duration (> 240 or <= 0) rejected
+  const badPause = await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: false, durationMinutes: 300 },
+  });
+  assert.equal(badPause.status, 400);
+
+  // Resume back before testing session creation pause
+  await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: true, syncNow: true },
+  });
+
+  // 3) Start Stock Opname with auto_sync_pause_minutes: 20 -> automatically pauses Auto-Sync
+  const pushCountBeforePause = pushCallCount;
+  const soStartRes = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: petugasToken,
+    body: {
+      scope_type: 'ALL',
+      ba_number: '020/PERPUS-BA/2026',
+      academic_year: '2026/2027',
+      team_members: 'Petugas Pelaksana',
+      auto_sync_pause_minutes: 20,
+    },
+  });
+  assert.equal(soStartRes.status, 201);
+  const opnameId = soStartRes.data.id as number;
+  assert.equal(soStartRes.data.sheetsStatus.autoSync, false);
+  assert.equal(soStartRes.data.sheetsStatus.autoSyncPaused, true);
+  assert.equal(soStartRes.data.sheetsStatus.autoSyncPauseDurationMinutes, 20);
+
+  // While paused, scanning books saves locally in SQLite and marks dirty='1', WITHOUT pushing to Spreadsheet!
+  const scanPausedRes = await ctx.req(`/stock-opnames/${opnameId}/scan`, {
+    method: 'POST',
+    token: petugasToken,
+    body: {
+      code: 'PAUSE-SO-01',
+      finding: 'RUSAK_RINGAN',
+      physical_damage_detail: 'Sampul lepas saat opname',
+      follow_up_plan: 'Lem & lakban ulang',
+    },
+  });
+  assert.equal(scanPausedRes.status, 200);
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(pushCallCount, pushCountBeforePause, 'Spreadsheet must NOT be pushed while Auto-Sync is paused');
+
+  const statusWhilePaused = await ctx.req('/sheets/status', { token: petugasToken });
+  assert.equal(statusWhilePaused.data.autoSync, false);
+  assert.equal(statusWhilePaused.data.dirty, true);
+
+  // 4) Petugas finishes scanning and clicks "Selesai Stock Opname & Sinkronkan Sekarang" -> immediately resumes & saves to Sheets
+  const finishSyncRes = await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: true, syncNow: true, reason: 'stock_opname_finished' },
+  });
+  assert.equal(finishSyncRes.status, 200);
+  assert.equal(finishSyncRes.data.autoSync, true);
+  assert.equal(finishSyncRes.data.autoSyncPaused, false);
+  assert.equal(finishSyncRes.data.sheetsSync.synced, true);
+  assert.equal(lastAutoSyncFlagFromGas, true);
+  assert.ok(pushCallCount > pushCountBeforePause);
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => String(r[1]).startsWith('SO-')));
+  assert.ok((gasStore.values.Daftar_Buku_Rusak || []).some((r) => String(r[3]).includes('PAUSE-SO-01')));
+
+  // 5) Test automatic timer expiration: pause for 15 min, backdate paused_until -> /sheets/status auto-resumes & sync-auto pushes
+  await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: petugasToken,
+    body: { enabled: false, durationMinutes: 15, reason: 'stock_opname' },
+  });
+  const detail = await ctx.req(`/stock-opnames/${opnameId}`, { token: petugasToken });
+  const item2 = detail.data.items.find((i: any) => i.accession_number_snapshot === 'PAUSE-SO-02');
+  await ctx.req(`/stock-opnames/${opnameId}/items/${item2.id}`, {
+    method: 'PATCH',
+    token: petugasToken,
+    body: { finding: 'TIDAK_DITEMUKAN', follow_up_plan: 'Cek ulang rak sejarah' },
+  });
+  // Simulate timer expiring 1 second ago
+  const pastIso = new Date(Date.now() - 1000).toISOString();
+  ctx.db.prepare("UPDATE library_settings SET value = ? WHERE key = 'google_sheets_auto_sync_paused_until'").run(pastIso);
+
+  const statusAfterExpiry = await ctx.req('/sheets/status', { token: petugasToken });
+  assert.equal(statusAfterExpiry.status, 200);
+  assert.equal(statusAfterExpiry.data.autoSync, true);
+  assert.equal(statusAfterExpiry.data.autoSyncPaused, false);
+
+  const syncAfterExpiry = await ctx.req('/sheets/sync-auto', { method: 'POST', token: petugasToken });
+  assert.equal(syncAfterExpiry.status, 200);
+  assert.equal(syncAfterExpiry.data.pushed, true);
+  assert.ok((gasStore.values.Daftar_Buku_Hilang || []).some((r) => String(r[3]).includes('PAUSE-SO-02')));
+
+  // 6) Test finalizing Stock Opname (Sahkan Berita Acara F-09) while paused -> auto-resumes AND syncs Stock Opname + Eksemplar immediately!
+  await ctx.req('/sheets/auto-sync', {
+    method: 'POST',
+    token: adminToken,
+    body: { enabled: false, durationMinutes: 30, reason: 'stock_opname' },
+  });
+  const finalizeRes = await ctx.req(`/stock-opnames/${opnameId}/finalize`, {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      discrepancy_notes: '1 rusak ringan dan 1 tidak ditemukan.',
+      recommendations: 'Perbaikan dan pelacakan koleksi.',
+      sync_to_catalog: true,
+    },
+  });
+  assert.equal(finalizeRes.status, 200);
+  assert.equal(finalizeRes.data.ok, true);
+  assert.equal(finalizeRes.data.sheetsStatus.autoSync, true);
+  assert.equal(finalizeRes.data.sheetsStatus.autoSyncPaused, false);
+  assert.equal(finalizeRes.data.sheetsSync.synced, true);
+  assert.equal(lastAutoSyncFlagFromGas, true);
+
+  // Verify Eksemplar statuses synced to Google Sheet immediately upon finalization
+  const copy1Row = (gasStore.values.Eksemplar || []).find((r) => r[2] === 'PAUSE-SO-01');
+  const copy2Row = (gasStore.values.Eksemplar || []).find((r) => r[2] === 'PAUSE-SO-02');
+  assert.ok(copy1Row && copy2Row);
+  assert.equal(copy1Row[8], 'RUSAK_RINGAN');
+  assert.equal(copy1Row[9], 'PERBAIKAN');
+  assert.equal(copy2Row[8], 'HILANG');
+  assert.equal(copy2Row[9], 'HILANG');
+});
+
+
 
 
 
