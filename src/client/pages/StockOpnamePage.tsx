@@ -101,6 +101,8 @@ interface StockOpnameHeader {
   recommendations: string;
   status: string;
   created_by: string;
+  updated_at?: string;
+  is_latest?: boolean;
   approved_by: string | null;
   approved_at: string | null;
   recap?: OpnameRecapSummary;
@@ -315,6 +317,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   const [createPauseMinutes, setCreatePauseMinutes] = useState<number>(15);
   const [remainingPauseSeconds, setRemainingPauseSeconds] = useState<number>(0);
   const [syncActionBusy, setSyncActionBusy] = useState(false);
+  const [settingLatestBusy, setSettingLatestBusy] = useState(false);
 
   const loadScopeOptions = useCallback(async () => {
     try {
@@ -417,8 +420,13 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       void loadOpnames();
       void loadSheetsStatus();
     };
-    const onSheetsStatusChanged = () => {
-      void loadSheetsStatus();
+    const onSheetsStatusChanged = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sheetsStatus?: SheetsStatusData }>)?.detail;
+      if (detail?.sheetsStatus) {
+        setSheetsStatus(detail.sheetsStatus);
+      } else {
+        void loadSheetsStatus();
+      }
     };
     window.addEventListener('sipus:data-updated', onUpdated);
     window.addEventListener('sipus:sheets-status-changed', onSheetsStatusChanged);
@@ -433,7 +441,12 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       setRemainingPauseSeconds(0);
       return;
     }
-    const targetMs = Date.parse(sheetsStatus.autoSyncPausedUntil);
+    const serverRemaining = Number(sheetsStatus.autoSyncPauseRemainingSeconds || 0);
+    const parsedTarget = Date.parse(sheetsStatus.autoSyncPausedUntil);
+    const targetMs =
+      Number.isFinite(serverRemaining) && serverRemaining > 0
+        ? Date.now() + serverRemaining * 1000
+        : parsedTarget;
     if (!Number.isFinite(targetMs)) {
       setRemainingPauseSeconds(0);
       return;
@@ -445,11 +458,17 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       if (rem === 0 && !expiredTriggered) {
         expiredTriggered = true;
         void (async () => {
-          await loadSheetsStatus();
-          window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed'));
           try {
-            await apiRequest('/sheets/sync-auto', { method: 'POST' });
-            window.dispatchEvent(new CustomEvent('sipus:data-updated'));
+            const fresh = await apiRequest<SheetsStatusData>('/sheets/status');
+            setSheetsStatus(fresh);
+            if (!fresh.autoSync) {
+              return;
+            }
+            window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { sheetsStatus: fresh } }));
+            if (fresh.dirty) {
+              await apiRequest('/sheets/sync-auto', { method: 'POST', json: { manual: false } });
+              window.dispatchEvent(new CustomEvent('sipus:data-updated'));
+            }
           } catch {
             // handled by App root sync loop / status error
           }
@@ -459,7 +478,12 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
     tick();
     const timer = window.setInterval(tick, 1000);
     return () => window.clearInterval(timer);
-  }, [sheetsStatus?.connected, sheetsStatus?.autoSync, sheetsStatus?.autoSyncPausedUntil, loadSheetsStatus]);
+  }, [
+    sheetsStatus?.connected,
+    sheetsStatus?.autoSync,
+    sheetsStatus?.autoSyncPausedUntil,
+    sheetsStatus?.autoSyncPauseRemainingSeconds,
+  ]);
 
   useEffect(() => {
     const resetPrint = () => setPrintMode('NONE');
@@ -477,7 +501,9 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
         json: { enabled: false, durationMinutes: minutes, reason: 'stock_opname' },
       });
       setSheetsStatus(res);
-      window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: false } }));
+      window.dispatchEvent(
+        new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: false, sheetsStatus: res } })
+      );
       showToast(
         `Jeda Auto-Sync Stock Opname aktif selama ${minutes} menit. Auto-Sync dan sinkronisasi ke Spreadsheet akan aktif kembali secara otomatis setelah durasi selesai atau Berita Acara disahkan.`,
         'info'
@@ -508,7 +534,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
     }
     setStartingSession(true);
     try {
-      const pauseMinsToSend = sheetsStatus?.connected && createPauseMinutes > 0 ? createPauseMinutes : 0;
+      const pauseMinsToSend = createPauseMinutes > 0 ? createPauseMinutes : 0;
       const res = await apiRequest<{
         id: number;
         opnameCode: string;
@@ -534,10 +560,15 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       });
       if (res.sheetsStatus) {
         setSheetsStatus(res.sheetsStatus);
-        window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: false } }));
+        window.dispatchEvent(
+          new CustomEvent('sipus:sheets-status-changed', {
+            detail: { manualResume: false, sheetsStatus: res.sheetsStatus },
+          })
+        );
       }
+      const pauseActivated = Boolean(res.sheetsStatus?.connected && pauseMinsToSend > 0 && res.sheetsStatus.autoSyncPaused);
       showToast(
-        pauseMinsToSend > 0
+        pauseActivated
           ? `Sesi Stock Opname ${res.opnameCode} (${res.scopeLabel}) dimulai — Jeda Auto-Sync ${pauseMinsToSend} menit aktif.`
           : `Sesi Stock Opname ${res.opnameCode} (${res.scopeLabel}) berhasil dibuat.`
       );
@@ -637,7 +668,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       await apiRequest(`/stock-opnames/${activeOpname.id}`, { method: 'PATCH', json: baForm });
       const res = await apiRequest<{
         ok: boolean;
-        sheetsSync?: { connected?: boolean; synced?: boolean; error?: string };
+        sheetsSync?: { connected?: boolean; synced?: boolean; reason?: string; error?: string };
         sheetsStatus?: SheetsStatusData;
       }>(`/stock-opnames/${activeOpname.id}/finalize`, {
         method: 'POST',
@@ -650,12 +681,19 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       if (res.sheetsStatus) {
         setSheetsStatus(res.sheetsStatus);
       }
-      window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: true } }));
+      window.dispatchEvent(
+        new CustomEvent('sipus:sheets-status-changed', {
+          detail: { manualResume: true, sheetsStatus: res.sheetsStatus },
+        })
+      );
       window.dispatchEvent(new CustomEvent('sipus:data-updated'));
       showToast(
         res.sheetsSync?.synced
           ? 'Berita Acara Stock Opname (F-09) disahkan & seluruh hasil otomatis tersimpan di Google Spreadsheet.'
-          : 'Berita Acara Stock Opname (F-09) disahkan.'
+          : res.sheetsSync?.connected
+          ? 'Berita Acara Stock Opname (F-09) disahkan & sinkronisasi ke Spreadsheet sedang diantrekan otomatis.'
+          : 'Berita Acara Stock Opname (F-09) disahkan.',
+        res.sheetsSync?.connected && !res.sheetsSync?.synced ? 'info' : 'success'
       );
       setFinalizeConfirmOpen(false);
       await loadOpnames(activeOpname.id);
@@ -673,7 +711,11 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       );
       if (res.sheetsStatus) {
         setSheetsStatus(res.sheetsStatus);
-        window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume: true } }));
+        window.dispatchEvent(
+          new CustomEvent('sipus:sheets-status-changed', {
+            detail: { manualResume: true, sheetsStatus: res.sheetsStatus },
+          })
+        );
       }
       window.dispatchEvent(new CustomEvent('sipus:data-updated'));
       showToast(`Sesi ${deleteTarget.opname_code} dihapus.`);
@@ -681,6 +723,47 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
       await loadOpnames();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal menghapus sesi stock opname.', 'error');
+    }
+  };
+
+  const handleSetLatest = async (id: number, refreshFromCatalog = false) => {
+    setSettingLatestBusy(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        addedCount?: number;
+        syncedLoanCount?: number;
+        stock_opname?: StockOpnameHeader;
+        sheetsSync?: { connected?: boolean; synced?: boolean };
+        sheetsStatus?: SheetsStatusData;
+      }>(`/stock-opnames/${id}/set-latest`, {
+        method: 'POST',
+        json: { refresh_from_catalog: refreshFromCatalog },
+      });
+      if (res.sheetsStatus) {
+        setSheetsStatus(res.sheetsStatus);
+        window.dispatchEvent(
+          new CustomEvent('sipus:sheets-status-changed', {
+            detail: { manualResume: false, sheetsStatus: res.sheetsStatus },
+          })
+        );
+      }
+      window.dispatchEvent(new CustomEvent('sipus:data-updated'));
+      const code = res.stock_opname?.opname_code || activeOpname?.opname_code || '';
+      if (refreshFromCatalog) {
+        const extra =
+          (res.addedCount || 0) > 0 || (res.syncedLoanCount || 0) > 0
+            ? ` (+${res.addedCount || 0} eksemplar baru, ${res.syncedLoanCount || 0} status pinjam diperbarui)`
+            : '';
+        showToast(`Sesi ${code} diperbarui dari katalog & dijadikan sesi terupdate${extra}.`);
+      } else {
+        showToast(`Sesi ${code} dijadikan sesi Stock Opname terupdate dan disinkronkan.`);
+      }
+      await loadOpnames(id);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal menjadikan sesi terupdate.', 'error');
+    } finally {
+      setSettingLatestBusy(false);
     }
   };
 
@@ -1204,9 +1287,14 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
         <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
           {/* Left column: Session list */}
           <div className="rounded-xl bg-white border border-slate-200 overflow-hidden self-start">
-            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between">
-              <span className="text-xs font-bold text-slate-900">Riwayat Sesi Stock Opname</span>
-              <span className="text-[11px] text-slate-500 tabular-nums">{opnames.length} sesi</span>
+            <div className="px-4 py-3 border-b border-slate-200 space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-slate-900">Riwayat Sesi Stock Opname</span>
+                <span className="text-[11px] text-slate-500 tabular-nums">{opnames.length} sesi</span>
+              </div>
+              <p className="text-[11px] text-slate-500 leading-snug">
+                Riwayat tersimpan permanen &amp; siap cetak Berita Acara kapan saja; hanya terhapus jika Anda menekan <strong>Hapus Sesi</strong>.
+              </p>
             </div>
             <div className="divide-y divide-slate-100 max-h-[520px] overflow-y-auto">
               {opnames.length === 0 ? (
@@ -1214,8 +1302,9 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                   Belum ada sesi stock opname. Klik <strong>Mulai Stock Opname Baru</strong> untuk memilih Rak, DDC, atau Seluruh Koleksi.
                 </div>
               ) : (
-                opnames.map((so) => {
+                opnames.map((so, idx) => {
                   const isActive = activeOpname?.id === so.id;
+                  const isLatestSession = Boolean(so.is_latest || idx === 0);
                   return (
                     <div
                       key={so.id}
@@ -1227,7 +1316,14 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                         className="w-full text-left"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-xs font-bold text-slate-900 truncate">{so.opname_code}</span>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="font-mono text-xs font-bold text-slate-900 truncate">{so.opname_code}</span>
+                            {isLatestSession && (
+                              <span className="shrink-0 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                                Terupdate
+                              </span>
+                            )}
+                          </div>
                           <StatusText status={so.status} />
                         </div>
                         <div className="mt-1 text-[11px] font-medium text-emerald-800 truncate">
@@ -1237,8 +1333,20 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                           {so.opname_date} · Awal {so.total_expected} · Baik {so.total_found} · Pinjam {so.total_borrowed || 0} · Rusak {so.total_damaged} · Hilang {so.total_missing}
                         </div>
                       </button>
-                      {canValidate && (
-                        <div className="mt-2 flex justify-end">
+                      {canOperate && (
+                        <div className="mt-2 flex items-center justify-between gap-2">
+                          {!isLatestSession ? (
+                            <button
+                              type="button"
+                              disabled={settingLatestBusy}
+                              onClick={() => void handleSetLatest(so.id, false)}
+                              className="text-[11px] text-emerald-700 hover:underline font-medium disabled:opacity-50"
+                            >
+                              Jadikan Terupdate
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-emerald-700 font-medium">Data aktif terbaru</span>
+                          )}
                           <button
                             type="button"
                             onClick={() => setDeleteTarget(so)}
@@ -1291,8 +1399,36 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 text-xs">
+                    {(activeOpname.is_latest || (opnames.length > 0 && opnames[0].id === activeOpname.id)) && (
+                      <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-emerald-100 text-emerald-800 border border-emerald-200">
+                        Sesi Terupdate
+                      </span>
+                    )}
                     <span className="text-slate-500 font-medium">{activeOpname.scope_label}</span>
                     <StatusText status={activeOpname.status} />
+                    {canOperate &&
+                      !(activeOpname.is_latest || (opnames.length > 0 && opnames[0].id === activeOpname.id)) && (
+                        <button
+                          type="button"
+                          disabled={settingLatestBusy}
+                          onClick={() => void handleSetLatest(activeOpname.id, false)}
+                          className="px-2.5 py-1 text-[11px] font-medium text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-md hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          {settingLatestBusy ? 'Memproses...' : 'Jadikan Terupdate'}
+                        </button>
+                      )}
+                    {canOperate && activeOpname.status !== 'DISAHKAN' && (
+                      <button
+                        type="button"
+                        disabled={settingLatestBusy}
+                        onClick={() => void handleSetLatest(activeOpname.id, true)}
+                        title="Sinkronkan koleksi baru di katalog & jadikan sesi ini sebagai data Stock Opname terupdate"
+                        className="px-2.5 py-1 text-[11px] font-medium text-slate-700 bg-slate-50 border border-slate-300 rounded-md hover:bg-slate-100 inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${settingLatestBusy ? 'animate-spin' : ''}`} />
+                        <span>Perbarui dari Katalog</span>
+                      </button>
+                    )}
                   </div>
                 </div>
 

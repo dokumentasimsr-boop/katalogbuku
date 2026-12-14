@@ -20,7 +20,60 @@ import {
   resumeAndSyncAfterStockOpname,
   setAppsScriptAutoSyncRemote,
   setAutoSyncPauseState,
+  syncMutationToSheetsNow,
 } from '../sheetsSync.ts';
+
+function formatUtcTimestampSql(): string {
+  return new Date().toISOString().replace('T', ' ').slice(0, 23);
+}
+
+function buildScopeFilter(
+  db: DatabaseSync,
+  scopeType: 'ALL' | 'RAK' | 'DDC',
+  scopeValue: string
+): { ok: true; scopeLabel: string; whereClause: string; params: Array<string | number> } | { ok: false; error: string } {
+  let scopeLabel = 'Seluruh Koleksi (Semua Rak & DDC)';
+  let whereClause = "bc.archived_at IS NULL AND bc.status != 'DIHAPUS' AND t.archived_at IS NULL";
+  const params: Array<string | number> = [];
+
+  if (scopeType === 'RAK') {
+    if (!scopeValue) {
+      return { ok: false, error: 'Pilih lokasi rak terlebih dahulu untuk stock opname berdasarkan Rak.' };
+    }
+    if (scopeValue.toUpperCase() === 'TANPA_RAK') {
+      whereClause += ' AND bc.rack_id IS NULL';
+      scopeLabel = 'Rak: Belum Ditempatkan di Rak';
+    } else {
+      const rackRow = db
+        .prepare('SELECT id, code, name FROM racks WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1')
+        .get(Number(scopeValue) || -1, scopeValue) as { id: number; code: string; name: string } | undefined;
+      if (!rackRow) {
+        return { ok: false, error: 'Lokasi rak yang dipilih tidak ditemukan.' };
+      }
+      whereClause += ' AND bc.rack_id = ?';
+      params.push(rackRow.id);
+      scopeLabel = `Rak ${rackRow.code} — ${rackRow.name}`;
+    }
+  } else if (scopeType === 'DDC') {
+    if (!scopeValue) {
+      return { ok: false, error: 'Pilih klasifikasi DDC terlebih dahulu untuk stock opname berdasarkan DDC.' };
+    }
+    if (scopeValue.toUpperCase() === 'TANPA_DDC') {
+      whereClause += " AND TRIM(COALESCE(t.ddc_class, '')) = ''";
+      scopeLabel = 'Klasifikasi DDC: Belum Diklasifikasi';
+    } else if (/^[0-9]00$/.test(scopeValue)) {
+      whereClause += " AND substr(TRIM(COALESCE(t.ddc_class, '')), 1, 1) = ?";
+      params.push(scopeValue[0]);
+      scopeLabel = `Klasifikasi DDC ${DDC_HUNDRED_LABELS[scopeValue] || scopeValue}`;
+    } else {
+      whereClause += " AND UPPER(TRIM(COALESCE(t.ddc_class, ''))) LIKE UPPER(?) || '%'";
+      params.push(scopeValue);
+      scopeLabel = `Klasifikasi DDC ${scopeValue}`;
+    }
+  }
+
+  return { ok: true, scopeLabel, whereClause, params };
+}
 
 const VALID_DOC_TYPES = [
   'SURAT_MASUK',
@@ -252,10 +305,15 @@ export function createAdminDocsRouter(db: DatabaseSync) {
   });
 
   router.get('/stock-opnames', requireAuth, (_req, res) => {
-    const list = db.prepare('SELECT * FROM stock_opnames ORDER BY id DESC LIMIT 50').all() as Array<Record<string, any>>;
+    const list = db
+      .prepare(
+        "SELECT * FROM stock_opnames ORDER BY replace(replace(COALESCE(NULLIF(updated_at, ''), created_at), 'T', ' '), 'Z', '') DESC, id DESC LIMIT 200"
+      )
+      .all() as Array<Record<string, any>>;
     res.json({
-      stock_opnames: list.map((row) => ({
+      stock_opnames: list.map((row, idx) => ({
         ...row,
+        is_latest: idx === 0,
         recap: buildOpnameRecap(row),
       })),
     });
@@ -266,10 +324,16 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     const header = db.prepare('SELECT * FROM stock_opnames WHERE id = ?').get(id) as Record<string, any> | undefined;
     if (!header) return res.status(404).json({ error: 'Data stock opname tidak ditemukan.' });
 
+    const latestRow = db
+      .prepare(
+        "SELECT id FROM stock_opnames ORDER BY replace(replace(COALESCE(NULLIF(updated_at, ''), created_at), 'T', ' '), 'Z', '') DESC, id DESC LIMIT 1"
+      )
+      .get() as { id: number } | undefined;
+
     const items = db
       .prepare(
         `SELECT soi.*,
-                COALESCE(NULLIF(soi.barcode_snapshot, ''), bc.barcode, bc.accession_number) as barcode,
+                COALESCE(NULLIF(soi.barcode_snapshot, ''), bc.barcode, soi.accession_number_snapshot) as barcode,
                 COALESCE(NULLIF(soi.ddc_class_snapshot, ''), t.ddc_class, '') as ddc_class,
                 COALESCE(NULLIF(soi.author_snapshot, ''), t.author, '') as author,
                 COALESCE(NULLIF(soi.publisher_year_snapshot, ''),
@@ -280,13 +344,13 @@ export function createAdminDocsRouter(db: DatabaseSync) {
                     ELSE '-'
                   END
                 ) as publisher_year,
-                bc.status as copy_status,
-                bc.condition as copy_condition,
+                COALESCE(bc.status, soi.last_system_status, 'TERSEDIA') as copy_status,
+                COALESCE(bc.condition, 'BAIK') as copy_condition,
                 COALESCE(r.code, NULLIF(soi.rack_code_snapshot, ''), '') as rack_code,
                 COALESCE(r.name, '') as rack_name
          FROM stock_opname_items soi
-         JOIN book_copies bc ON bc.id = soi.copy_id
-         JOIN book_titles t ON t.id = bc.title_id
+         LEFT JOIN book_copies bc ON bc.id = soi.copy_id
+         LEFT JOIN book_titles t ON t.id = bc.title_id
          LEFT JOIN racks r ON r.id = bc.rack_id
          WHERE soi.opname_id = ?
          ORDER BY soi.accession_number_snapshot ASC`
@@ -298,7 +362,10 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     const missing_items = items.filter((it) => String(it.finding || '').toUpperCase() === 'TIDAK_DITEMUKAN');
 
     res.json({
-      stock_opname: header,
+      stock_opname: {
+        ...header,
+        is_latest: Boolean(latestRow && Number(latestRow.id) === Number(header.id)),
+      },
       recap,
       items,
       damaged_items,
@@ -329,45 +396,11 @@ export function createAdminDocsRouter(db: DatabaseSync) {
       const executorName = cleanStr(req.body?.executor_name, 140) || teamMembers;
       const executorNiy = cleanStr(req.body?.executor_niy, 60) || '-';
 
-      let scopeLabel = 'Seluruh Koleksi (Semua Rak & DDC)';
-      let whereClause = "bc.archived_at IS NULL AND bc.status != 'DIHAPUS' AND t.archived_at IS NULL";
-      const params: Array<string | number> = [];
-
-      if (scopeType === 'RAK') {
-        if (!scopeValue) {
-          return res.status(400).json({ error: 'Pilih lokasi rak terlebih dahulu untuk stock opname berdasarkan Rak.' });
-        }
-        if (scopeValue.toUpperCase() === 'TANPA_RAK') {
-          whereClause += ' AND bc.rack_id IS NULL';
-          scopeLabel = 'Rak: Belum Ditempatkan di Rak';
-        } else {
-          const rackRow = db
-            .prepare('SELECT id, code, name FROM racks WHERE id = ? OR UPPER(code) = UPPER(?) LIMIT 1')
-            .get(Number(scopeValue) || -1, scopeValue) as { id: number; code: string; name: string } | undefined;
-          if (!rackRow) {
-            return res.status(400).json({ error: 'Lokasi rak yang dipilih tidak ditemukan.' });
-          }
-          whereClause += ' AND bc.rack_id = ?';
-          params.push(rackRow.id);
-          scopeLabel = `Rak ${rackRow.code} — ${rackRow.name}`;
-        }
-      } else if (scopeType === 'DDC') {
-        if (!scopeValue) {
-          return res.status(400).json({ error: 'Pilih klasifikasi DDC terlebih dahulu untuk stock opname berdasarkan DDC.' });
-        }
-        if (scopeValue.toUpperCase() === 'TANPA_DDC') {
-          whereClause += " AND TRIM(COALESCE(t.ddc_class, '')) = ''";
-          scopeLabel = 'Klasifikasi DDC: Belum Diklasifikasi';
-        } else if (/^[0-9]00$/.test(scopeValue)) {
-          whereClause += " AND substr(TRIM(COALESCE(t.ddc_class, '')), 1, 1) = ?";
-          params.push(scopeValue[0]);
-          scopeLabel = `Klasifikasi DDC ${DDC_HUNDRED_LABELS[scopeValue] || scopeValue}`;
-        } else {
-          whereClause += " AND UPPER(TRIM(COALESCE(t.ddc_class, ''))) LIKE UPPER(?) || '%'";
-          params.push(scopeValue);
-          scopeLabel = `Klasifikasi DDC ${scopeValue}`;
-        }
+      const scopeCheck = buildScopeFilter(db, scopeType, scopeValue);
+      if (!scopeCheck.ok) {
+        return res.status(400).json({ error: scopeCheck.error });
       }
+      const { scopeLabel, whereClause, params } = scopeCheck;
 
       const opnameCode = `SO-${opnameDate.replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
@@ -404,6 +437,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
         return res.status(400).json({ error: `Tidak ada eksemplar koleksi pada cakupan "${scopeLabel}".` });
       }
 
+      const nowStamp = formatUtcTimestampSql();
       const result = withImmediateTransaction(db, () => {
         const info = db
           .prepare(
@@ -411,8 +445,8 @@ export function createAdminDocsRouter(db: DatabaseSync) {
                opname_code, opname_date, scope_type, scope_value, scope_label,
                ba_number, academic_year, headmaster_name, headmaster_niy,
                head_library_name, head_library_niy, executor_name, executor_niy,
-               team_members, total_expected, status, created_by
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BERJALAN', ?)`
+               team_members, total_expected, status, created_by, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'BERJALAN', ?, ?)`
           )
           .run(
             opnameCode,
@@ -430,7 +464,8 @@ export function createAdminDocsRouter(db: DatabaseSync) {
             executorNiy,
             teamMembers,
             copies.length,
-            req.user!.full_name
+            req.user!.full_name,
+            nowStamp
           );
 
         const opnameId = Number(info.lastInsertRowid);
@@ -515,6 +550,12 @@ export function createAdminDocsRouter(db: DatabaseSync) {
           reason: 'stock_opname',
           actorUsername: req.user!.username,
         });
+        db.prepare(
+          `INSERT INTO library_settings (key, value, updated_at, updated_by)
+           VALUES ('google_sheets_dirty', '1', datetime('now'), ?)
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now'), updated_by = excluded.updated_by`
+        ).run(req.user!.username);
+        res.locals.sheetsAutoSyncHandled = true;
         await Promise.race([
           setAppsScriptAutoSyncRemote(db, false, req.user!.username),
           new Promise<void>((resolve) => setTimeout(resolve, 1200)),
@@ -653,6 +694,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
           itemId,
           opnameId
         );
+        db.prepare('UPDATE stock_opnames SET updated_at = ? WHERE id = ?').run(formatUtcTimestampSql(), opnameId);
         return recomputeOpnameTotals(db, opnameId);
       });
 
@@ -721,6 +763,7 @@ export function createAdminDocsRouter(db: DatabaseSync) {
           req.user!.full_name,
           item.id
         );
+        db.prepare('UPDATE stock_opnames SET updated_at = ? WHERE id = ?').run(formatUtcTimestampSql(), opnameId);
         return recomputeOpnameTotals(db, opnameId);
       });
 
@@ -742,13 +785,14 @@ export function createAdminDocsRouter(db: DatabaseSync) {
       const existing = db.prepare('SELECT id FROM stock_opnames WHERE id = ?').get(opnameId);
       if (!existing) return res.status(404).json({ error: 'Sesi stock opname tidak ditemukan.' });
 
+      const nowStamp = formatUtcTimestampSql();
       withImmediateTransaction(db, () => {
         recomputeOpnameTotals(db, opnameId);
         db.prepare(
           `UPDATE stock_opnames
-           SET discrepancy_notes = ?, recommendations = ?, status = 'DISAHKAN', approved_by = ?, approved_at = datetime('now')
+           SET discrepancy_notes = ?, recommendations = ?, status = 'DISAHKAN', approved_by = ?, approved_at = datetime('now'), updated_at = ?
            WHERE id = ?`
-        ).run(discrepancyNotes, recommendations, req.user!.full_name, opnameId);
+        ).run(discrepancyNotes, recommendations, req.user!.full_name, nowStamp, opnameId);
 
         if (syncToCatalog) {
           const items = db
@@ -807,10 +851,205 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     }
   );
 
+  router.post(
+    '/stock-opnames/:id/set-latest',
+    requireAuth,
+    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
+    async (req: AuthenticatedRequest, res) => {
+      const opnameId = Number(req.params.id);
+      const existing = db.prepare('SELECT * FROM stock_opnames WHERE id = ?').get(opnameId) as
+        | Record<string, any>
+        | undefined;
+      if (!existing) return res.status(404).json({ error: 'Sesi stock opname tidak ditemukan.' });
+
+      const refreshFromCatalog = Boolean(req.body?.refresh_from_catalog);
+      const nowStamp = formatUtcTimestampSql();
+      let addedCount = 0;
+      let syncedLoanCount = 0;
+
+      withImmediateTransaction(db, () => {
+        if (refreshFromCatalog && existing.status !== 'DISAHKAN') {
+          const scopeType = (
+            String(existing.scope_type || 'ALL').toUpperCase() === 'RAK'
+              ? 'RAK'
+              : String(existing.scope_type || 'ALL').toUpperCase() === 'DDC'
+              ? 'DDC'
+              : 'ALL'
+          ) as 'ALL' | 'RAK' | 'DDC';
+          const scopeCheck = buildScopeFilter(db, scopeType, String(existing.scope_value || ''));
+          if (scopeCheck.ok) {
+            const copies = db
+              .prepare(
+                `SELECT bc.id, bc.accession_number, bc.barcode, bc.status as copy_status, bc.condition as copy_condition,
+                        t.title, t.author, t.publisher, t.publish_year, t.ddc_class,
+                        COALESCE(r.code, '') as rack_code,
+                        EXISTS (
+                          SELECT 1 FROM loans l WHERE l.copy_id = bc.id AND l.status IN ('DIPINJAM','TERLAMBAT')
+                        ) as has_active_loan
+                 FROM book_copies bc
+                 JOIN book_titles t ON t.id = bc.title_id
+                 LEFT JOIN racks r ON r.id = bc.rack_id
+                 WHERE ${scopeCheck.whereClause}
+                 ORDER BY bc.accession_number ASC`
+              )
+              .all(...scopeCheck.params) as Array<{
+              id: number;
+              accession_number: string;
+              barcode: string;
+              copy_status: string;
+              copy_condition: string;
+              title: string;
+              author: string;
+              publisher: string;
+              publish_year: string;
+              ddc_class: string;
+              rack_code: string;
+              has_active_loan: number;
+            }>;
+
+            const existingItems = db
+              .prepare('SELECT id, copy_id, finding FROM stock_opname_items WHERE opname_id = ?')
+              .all(opnameId) as Array<{ id: number; copy_id: number; finding: string }>;
+            const byCopyId = new Map(existingItems.map((it) => [Number(it.copy_id), it]));
+
+            const insItem = db.prepare(
+              `INSERT INTO stock_opname_items (
+                 opname_id, copy_id, accession_number_snapshot, barcode_snapshot, ddc_class_snapshot,
+                 title_snapshot, author_snapshot, publisher_year_snapshot, rack_code_snapshot,
+                 finding, damage_category, physical_damage_detail, follow_up_plan,
+                 last_system_status, last_borrower_snapshot, checked_by
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            );
+
+            for (const c of copies) {
+              const pubYear = [c.publisher, c.publish_year].filter(Boolean).join(' / ') || '-';
+              const cur = byCopyId.get(Number(c.id));
+              if (!cur) {
+                let initialFinding: string = 'SESUAI';
+                let damageCategory = '';
+                let physicalDetail = '';
+                let followUp = '';
+                if (c.has_active_loan || c.copy_status === 'DIPINJAM') {
+                  initialFinding = 'SEDANG_DIPINJAM';
+                } else if (c.copy_status === 'HILANG' || c.copy_condition === 'HILANG') {
+                  initialFinding = 'TIDAK_DITEMUKAN';
+                  followUp = 'Penelusuran lanjutan & konfirmasi peminjam terakhir';
+                } else if (c.copy_condition === 'RUSAK_BERAT' || c.copy_status === 'RUSAK') {
+                  initialFinding = 'RUSAK_BERAT';
+                  damageCategory = 'Rusak Berat';
+                  physicalDetail = 'Kerusakan berat / usang';
+                  followUp = 'Usul penyiangan / penghapusan koleksi';
+                } else if (c.copy_condition === 'RUSAK_RINGAN' || c.copy_status === 'PERBAIKAN') {
+                  initialFinding = 'RUSAK_RINGAN';
+                  damageCategory = 'Rusak Ringan';
+                  physicalDetail = 'Perlu perbaikan fisik / penjilidan ulang';
+                  followUp = 'Perbaikan fisik & cetak ulang label';
+                }
+                const lastBorrower = lookupLastBorrowerSnapshot(db, c.id);
+                insItem.run(
+                  opnameId,
+                  c.id,
+                  c.accession_number,
+                  c.barcode || c.accession_number,
+                  c.ddc_class || '',
+                  c.title,
+                  c.author || '-',
+                  pubYear,
+                  c.rack_code || '',
+                  initialFinding,
+                  damageCategory,
+                  physicalDetail,
+                  followUp,
+                  c.copy_status,
+                  lastBorrower,
+                  req.user!.full_name
+                );
+                addedCount++;
+              } else {
+                db.prepare(
+                  `UPDATE stock_opname_items
+                   SET barcode_snapshot = ?, ddc_class_snapshot = ?, title_snapshot = ?, author_snapshot = ?,
+                       publisher_year_snapshot = ?, rack_code_snapshot = ?
+                   WHERE id = ?`
+                ).run(
+                  c.barcode || c.accession_number,
+                  c.ddc_class || '',
+                  c.title,
+                  c.author || '-',
+                  pubYear,
+                  c.rack_code || '',
+                  cur.id
+                );
+                if (cur.finding === 'SESUAI' && (c.has_active_loan || c.copy_status === 'DIPINJAM')) {
+                  db.prepare(
+                    `UPDATE stock_opname_items
+                     SET finding = 'SEDANG_DIPINJAM', last_system_status = ?, last_borrower_snapshot = ?
+                     WHERE id = ?`
+                  ).run(c.copy_status, lookupLastBorrowerSnapshot(db, c.id), cur.id);
+                  syncedLoanCount++;
+                } else if (cur.finding === 'SEDANG_DIPINJAM' && !c.has_active_loan && c.copy_status === 'TERSEDIA') {
+                  db.prepare(
+                    `UPDATE stock_opname_items
+                     SET finding = 'SESUAI', last_system_status = 'TERSEDIA'
+                     WHERE id = ?`
+                  ).run(cur.id);
+                  syncedLoanCount++;
+                }
+              }
+            }
+
+            if (existingItems.length > 0 || copies.length > 0) {
+              recomputeOpnameTotals(db, opnameId);
+            }
+          }
+        }
+
+        db.prepare('UPDATE stock_opnames SET updated_at = ? WHERE id = ?').run(nowStamp, opnameId);
+      });
+
+      writeAuditLog(db, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        userRole: req.user!.role,
+        action: 'STOCK_OPNAME_SET_LATEST',
+        entityType: 'STOCK_OPNAME',
+        entityId: opnameId,
+        detail: {
+          opnameCode: existing.opname_code,
+          refreshFromCatalog,
+          addedCount,
+          syncedLoanCount,
+        },
+        ipAddress: getClientIp(req),
+      });
+
+      const googleToken =
+        typeof req.headers['x-google-access-token'] === 'string'
+          ? req.headers['x-google-access-token'].trim()
+          : '';
+      const sheetsSync = await syncMutationToSheetsNow(db, req.user!.username, googleToken || undefined);
+      res.locals.sheetsAutoSyncHandled = true;
+
+      const updated = db.prepare('SELECT * FROM stock_opnames WHERE id = ?').get(opnameId) as Record<string, any>;
+      res.json({
+        ok: true,
+        addedCount,
+        syncedLoanCount,
+        stock_opname: {
+          ...updated,
+          is_latest: true,
+          recap: buildOpnameRecap(updated),
+        },
+        sheetsSync,
+        sheetsStatus: getSheetsIntegrationStatus(db),
+      });
+    }
+  );
+
   router.delete(
     '/stock-opnames/:id',
     requireAuth,
-    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN'),
+    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
     async (req: AuthenticatedRequest, res) => {
       const opnameId = Number(req.params.id);
       const existing = db.prepare('SELECT id, opname_code FROM stock_opnames WHERE id = ?').get(opnameId) as
@@ -840,17 +1079,20 @@ export function createAdminDocsRouter(db: DatabaseSync) {
       const wasStockOpnamePaused =
         Boolean(pausedUntilRow?.value) && (!pauseReasonRow?.value || pauseReasonRow.value === 'stock_opname');
 
+      const googleToken =
+        typeof req.headers['x-google-access-token'] === 'string'
+          ? req.headers['x-google-access-token'].trim()
+          : '';
+
       if (wasStockOpnamePaused && !hasActiveStockOpnameSession(db)) {
-        const googleToken =
-          typeof req.headers['x-google-access-token'] === 'string'
-            ? req.headers['x-google-access-token'].trim()
-            : '';
         const syncOutcome = await resumeAndSyncAfterStockOpname(db, req.user!.username, googleToken || undefined);
         res.locals.sheetsAutoSyncHandled = true;
         return res.json({ ok: true, sheetsSync: syncOutcome.sheetsSync, sheetsStatus: syncOutcome.status });
       }
 
-      res.json({ ok: true });
+      const sheetsSync = await syncMutationToSheetsNow(db, req.user!.username, googleToken || undefined);
+      res.locals.sheetsAutoSyncHandled = true;
+      res.json({ ok: true, sheetsSync, sheetsStatus: getSheetsIntegrationStatus(db) });
     }
   );
 

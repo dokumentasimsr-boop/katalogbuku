@@ -53,11 +53,17 @@ function SipusRoot() {
     lastError: '',
   });
   const [syncingSheets, setSyncingSheets] = useState(false);
+  const sheetsStatusRef = useRef<SheetsStatusData>(sheetsStatus);
   const syncInFlightRef = useRef(false);
   const pendingSyncRef = useRef(false);
   const mutationTimerRef = useRef<number | null>(null);
   const lastPullSeqRef = useRef<number | null>(null);
   const wasTimedPausedRef = useRef(false);
+
+  const applySheetsStatus = useCallback((next: SheetsStatusData) => {
+    sheetsStatusRef.current = next;
+    setSheetsStatus(next);
+  }, []);
 
   const refreshProfileBranding = useCallback(() => {
     apiRequest<{ profile: { nama_perpustakaan: string; logo_data_url: string } }>('/opac/profile')
@@ -71,7 +77,7 @@ function SipusRoot() {
   const refreshSheetsStatus = useCallback(() => {
     apiRequest<SheetsStatusData>('/sheets/status')
       .then((res) => {
-        setSheetsStatus(res);
+        applySheetsStatus(res);
         const seq = Number(res.pullSeq || 0);
         if (lastPullSeqRef.current === null) {
           lastPullSeqRef.current = seq;
@@ -82,7 +88,7 @@ function SipusRoot() {
         }
       })
       .catch(() => {});
-  }, [refreshProfileBranding]);
+  }, [applySheetsStatus, refreshProfileBranding]);
 
   useEffect(() => {
     initGoogleAuth();
@@ -111,21 +117,33 @@ function SipusRoot() {
     if (!user) return;
     refreshSheetsStatus();
     const onStatusChanged = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ manualResume?: boolean }>)?.detail;
+      const detail = (ev as CustomEvent<{ manualResume?: boolean; sheetsStatus?: SheetsStatusData }>)?.detail;
       if (detail?.manualResume) {
         wasTimedPausedRef.current = false;
+      }
+      if (detail?.sheetsStatus) {
+        applySheetsStatus(detail.sheetsStatus);
+        if (!detail.sheetsStatus.autoSync && mutationTimerRef.current) {
+          window.clearTimeout(mutationTimerRef.current);
+          mutationTimerRef.current = null;
+        }
       }
       refreshSheetsStatus();
     };
     window.addEventListener('sipus:sheets-status-changed', onStatusChanged);
     return () => window.removeEventListener('sipus:sheets-status-changed', onStatusChanged);
-  }, [user, refreshSheetsStatus]);
+  }, [user, applySheetsStatus, refreshSheetsStatus]);
 
   const runAutoTwoWaySync = useCallback(
     async (manual = false) => {
       if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
-      if (!sheetsStatus.connected) return;
-      if (sheetsStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
+      const curStatus = sheetsStatusRef.current;
+      if (!curStatus.connected) return;
+      if (!manual) {
+        if (!curStatus.autoSync) return;
+        if (curStatus.autoSyncPausedUntil && Date.parse(curStatus.autoSyncPausedUntil) > Date.now()) return;
+      }
+      if (curStatus.requiresGoogleLogin && !getGoogleAccessToken()) return;
       if (syncInFlightRef.current) {
         if (!manual) pendingSyncRef.current = true;
         return;
@@ -135,15 +153,22 @@ function SipusRoot() {
       if (manual) setSyncingSheets(true);
       try {
         const res = await apiRequest<{
-          mode: 'push' | 'pull';
+          mode: 'push' | 'pull' | 'none';
           pushed: boolean;
           changed: boolean;
+          skipped?: boolean;
+          paused?: boolean;
           updatedCount: number;
           insertedCount: number;
           deletedCount?: number;
           syncedAt: string;
           pullSeq?: number;
-        }>('/sheets/sync-auto', { method: 'POST' });
+        }>('/sheets/sync-auto', { method: 'POST', json: { manual } });
+
+        if (res.skipped || res.paused) {
+          refreshSheetsStatus();
+          return;
+        }
 
         const prevPullSeq = lastPullSeqRef.current;
         const nextPullSeq = typeof res.pullSeq === 'number' ? res.pullSeq : null;
@@ -180,16 +205,16 @@ function SipusRoot() {
         if (manual) setSyncingSheets(false);
         if (pendingSyncRef.current) {
           pendingSyncRef.current = false;
-          window.setTimeout(() => {
-            void runAutoTwoWaySync(false);
-          }, 50);
+          if (sheetsStatusRef.current.autoSync) {
+            window.setTimeout(() => {
+              void runAutoTwoWaySync(false);
+            }, 50);
+          }
         }
       }
     },
     [
       user,
-      sheetsStatus.connected,
-      sheetsStatus.requiresGoogleLogin,
       refreshProfileBranding,
       refreshSheetsStatus,
       showToast,
@@ -202,16 +227,30 @@ function SipusRoot() {
       (!sheetsStatus.requiresGoogleLogin || googleHasToken)
   );
 
-  // Immediately push/sync after every website mutation when needed (skip if server already synced)
+  // Immediately push/sync after every website mutation when needed (skip if server already synced or paused)
   useEffect(() => {
     if (!user || !ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role)) return;
 
     const onMutationCompleted = (ev: Event) => {
-      const detail = (ev as CustomEvent<{ sheetsSync?: { synced?: boolean } }>)?.detail;
-      refreshSheetsStatus();
-      if (!sheetsStatus.connected || !sheetsStatus.autoSync) return;
+      const detail = (ev as CustomEvent<{
+        sheetsSync?: { synced?: boolean };
+        sheetsStatus?: SheetsStatusData;
+      }>)?.detail;
+      if (detail?.sheetsStatus) {
+        applySheetsStatus(detail.sheetsStatus);
+      } else {
+        refreshSheetsStatus();
+      }
+      const curStatus = detail?.sheetsStatus || sheetsStatusRef.current;
+      if (!curStatus.connected || !curStatus.autoSync) {
+        if (mutationTimerRef.current) {
+          window.clearTimeout(mutationTimerRef.current);
+          mutationTimerRef.current = null;
+        }
+        return;
+      }
       if (detail?.sheetsSync?.synced) return;
-      if (sheetsStatus.requiresGoogleLogin) {
+      if (curStatus.requiresGoogleLogin) {
         if (!getGoogleAccessToken()) return;
         if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
         mutationTimerRef.current = window.setTimeout(() => {
@@ -232,9 +271,7 @@ function SipusRoot() {
     };
   }, [
     user,
-    sheetsStatus.connected,
-    sheetsStatus.autoSync,
-    sheetsStatus.requiresGoogleLogin,
+    applySheetsStatus,
     refreshSheetsStatus,
     runAutoTwoWaySync,
   ]);
@@ -308,8 +345,14 @@ function SipusRoot() {
     if (!user || !sheetsStatus.connected) return;
     if (!sheetsStatus.autoSync && sheetsStatus.autoSyncPausedUntil) {
       wasTimedPausedRef.current = true;
+      const remainingSecs = Number(sheetsStatus.autoSyncPauseRemainingSeconds || 0);
       const targetMs = Date.parse(sheetsStatus.autoSyncPausedUntil);
-      const delayMs = Number.isFinite(targetMs) ? Math.max(300, targetMs - Date.now() + 300) : 5000;
+      const delayMs =
+        Number.isFinite(remainingSecs) && remainingSecs > 0
+          ? remainingSecs * 1000 + 400
+          : Number.isFinite(targetMs)
+          ? Math.max(400, targetMs - Date.now() + 400)
+          : 5000;
       const expiryTimer = window.setTimeout(() => {
         refreshSheetsStatus();
       }, delayMs);
@@ -333,6 +376,7 @@ function SipusRoot() {
     sheetsStatus.connected,
     sheetsStatus.autoSync,
     sheetsStatus.autoSyncPausedUntil,
+    sheetsStatus.autoSyncPauseRemainingSeconds,
     refreshSheetsStatus,
     showToast,
   ]);

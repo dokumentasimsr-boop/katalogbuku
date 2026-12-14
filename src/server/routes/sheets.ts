@@ -226,6 +226,23 @@ export function createSheetsRouter(db: DatabaseSync) {
       rawAction === 'push' ? 'push' : rawAction === 'pull' ? 'pull' : 'sync';
     const changedSheet = cleanStr(req.body?.changedSheet, 80);
 
+    const isManualMenuFromSheet = changedSheet.toUpperCase() === 'MANUAL_MENU';
+    if (!status.autoSync && !isManualMenuFromSheet) {
+      return res.json({
+        ok: true,
+        action,
+        changedSheet,
+        skipped: true,
+        paused: true,
+        autoSync: false,
+        autoSyncPaused: true,
+        autoSyncPausedUntil: status.autoSyncPausedUntil,
+        autoSyncPauseRemainingSeconds: status.autoSyncPauseRemainingSeconds,
+        pullSeq: status.pullSeq,
+        reason: 'Auto-Sync Google Spreadsheet sedang dijeda.',
+      });
+    }
+
     try {
       if (action === 'push') {
         const pushRes = await pushDatabaseToSheetsAuto(db);
@@ -556,6 +573,25 @@ export function createSheetsRouter(db: DatabaseSync) {
       const status = getSheetsIntegrationStatus(db);
       if (!status.connected) {
         return res.status(400).json({ error: 'Belum ada Google Spreadsheet yang terhubung.' });
+      }
+      const isManual = Boolean(req.body?.manual);
+      if (!isManual && !status.autoSync) {
+        return res.json({
+          mode: 'none',
+          pushed: false,
+          changed: false,
+          skipped: true,
+          paused: true,
+          updatedCount: 0,
+          insertedCount: 0,
+          deletedCount: 0,
+          syncedAt: status.lastSyncAt || '',
+          pullSeq: status.pullSeq,
+          autoSync: false,
+          autoSyncPaused: true,
+          autoSyncPausedUntil: status.autoSyncPausedUntil,
+          autoSyncPauseRemainingSeconds: status.autoSyncPauseRemainingSeconds,
+        });
       }
       const target = await resolveSyncTarget(db, accessToken);
       if (!target) {

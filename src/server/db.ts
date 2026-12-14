@@ -712,7 +712,8 @@ export function initializeSchema(db: DatabaseSync): void {
       approved_by TEXT,
       approved_at TEXT,
       created_by TEXT NOT NULL,
-      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      created_at TEXT NOT NULL DEFAULT (datetime('now')),
+      updated_at TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS stock_opname_items (
@@ -830,6 +831,7 @@ export function initializeSchema(db: DatabaseSync): void {
   addSoCol('total_minor_damage', 'INTEGER NOT NULL DEFAULT 0');
   addSoCol('total_borrowed', 'INTEGER NOT NULL DEFAULT 0');
   addSoCol('total_heavy_damage', 'INTEGER NOT NULL DEFAULT 0');
+  addSoCol('updated_at', "TEXT NOT NULL DEFAULT ''");
 
   const soiDdlRow = db
     .prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'stock_opname_items'")

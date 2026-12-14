@@ -4780,6 +4780,7 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
 
   const gasUrl = 'https://script.google.com/macros/s/sipus-so-pause-sync-test/exec';
   let pushCallCount = 0;
+  let pullCallCount = 0;
   let lastAutoSyncFlagFromGas: boolean | null = null;
   const gasStore: {
     spreadsheetId: string;
@@ -4805,6 +4806,7 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
       );
     }
     if (payload.action === 'pull') {
+      pullCallCount += 1;
       const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
       return new Response(
         JSON.stringify({
@@ -4966,6 +4968,44 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(statusWhilePaused.data.autoSync, false);
   assert.equal(statusWhilePaused.data.dirty, true);
 
+  // While paused, GAS webhooks (1-min scheduled / onEdit) and automatic client sync-auto MUST be blocked!
+  const pullCountBeforePauseChecks = pullCallCount;
+  const webhookToken = (
+    ctx.db.prepare("SELECT value FROM library_settings WHERE key = 'google_apps_script_token'").get() as {
+      value: string;
+    }
+  ).value;
+
+  const webhookScheduledRes = await ctx.req('/sheets/webhook', {
+    method: 'POST',
+    body: { token: webhookToken, action: 'sync', changedSheet: 'SCHEDULED' },
+  });
+  assert.equal(webhookScheduledRes.status, 200);
+  assert.equal(webhookScheduledRes.data.ok, true);
+  assert.equal(webhookScheduledRes.data.skipped, true);
+  assert.equal(webhookScheduledRes.data.paused, true);
+
+  const webhookEditRes = await ctx.req('/sheets/webhook', {
+    method: 'POST',
+    body: { token: webhookToken, action: 'sync', changedSheet: 'Eksemplar' },
+  });
+  assert.equal(webhookEditRes.status, 200);
+  assert.equal(webhookEditRes.data.skipped, true);
+  assert.equal(webhookEditRes.data.paused, true);
+
+  const autoSyncWhilePausedRes = await ctx.req('/sheets/sync-auto', {
+    method: 'POST',
+    token: petugasToken,
+    body: { manual: false },
+  });
+  assert.equal(autoSyncWhilePausedRes.status, 200);
+  assert.equal(autoSyncWhilePausedRes.data.mode, 'none');
+  assert.equal(autoSyncWhilePausedRes.data.skipped, true);
+  assert.equal(autoSyncWhilePausedRes.data.paused, true);
+
+  assert.equal(pullCallCount, pullCountBeforePauseChecks, 'No GAS pull may run while paused');
+  assert.equal(pushCallCount, pushCountBeforePause, 'No GAS push may run while paused');
+
   // 4) Autonomous timer expiration WITHOUT pressing any button -> server timer auto-resumes & pushes to Google Sheets!
   const soonIso = new Date(Date.now() + 80).toISOString();
   ctx.db.prepare("UPDATE library_settings SET value = ? WHERE key = 'google_sheets_auto_sync_paused_until'").run(soonIso);
@@ -5011,6 +5051,9 @@ test('Stock Opname Timed Auto-Sync Pause (5-60 min), Auto-Resume on Timer Expiry
   assert.equal(finalizeRes.data.sheetsStatus.autoSyncPaused, false);
   assert.equal(finalizeRes.data.sheetsSync.synced, true);
   assert.equal(lastAutoSyncFlagFromGas, true);
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => String(r[1]).startsWith('SO-') && String(r[14]) === 'DISAHKAN'));
+  assert.ok((gasStore.values.Rekap_Stock_Opname || []).some((r) => String(r[0]).startsWith('SO-')));
+  assert.ok((gasStore.values.Daftar_Buku_Rusak || []).some((r) => String(r[3]).includes('PAUSE-SO-01')));
   assert.ok((gasStore.values.Daftar_Buku_Hilang || []).some((r) => String(r[3]).includes('PAUSE-SO-02')));
 
   const copy1Row = (gasStore.values.Eksemplar || []).find((r) => r[2] === 'PAUSE-SO-01');
@@ -5198,6 +5241,248 @@ test('27. Transient "Service Spreadsheets failed" Auto-Retry Recovery & Concurre
   assert.equal(c3.status, 200);
   assert.equal(gasStore.pullCalls - pullsBeforeCoalesce, 1, '3 concurrent idle syncs must coalesce to 1 GAS pull');
 });
+
+test('28. Permanent Stock Opname History, Sheets Restoration, Sesi Terupdate Promotion & Manual Delete Only', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const gasUrl = 'https://script.google.com/macros/s/AKfycbPermHistoryStockOpname28/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_so_perm_028',
+    title: 'SIPUS Permanent SO History',
+    values: {},
+  };
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith(gasUrl)) {
+      return origFetch(input, init);
+    }
+    const payload = JSON.parse(String(init?.body || '{}'));
+    if (payload.action === 'pull') {
+      const tabs: string[] = payload.tabs || Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'push') {
+      const data = payload.data || {};
+      for (const [tab, rows] of Object.entries(data)) {
+        gasStore.values[tab] = rows as unknown[][];
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, triggersInstalled: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  // 1) Setup Admin & Petugas + Catalog
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminperm', full_name: 'Kepala Perpus', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  await ctx.req('/users', {
+    method: 'POST',
+    token: adminToken,
+    body: { username: 'petugas_perm', full_name: 'Petugas Perpus', role: 'PETUGAS', password: 'PasswordKuat123' },
+  });
+  const petugasLogin = await ctx.req('/auth/login', {
+    method: 'POST',
+    body: { username: 'petugas_perm', password: 'PasswordKuat123' },
+  });
+  assert.equal(petugasLogin.status, 200);
+  const petugasToken = petugasLogin.data.token as string;
+
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  const titleRes = await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Fiqih Sunnah Lengkap',
+      author: 'Sayyid Sabiq',
+      ddc_class: '297.3',
+      copies: [
+        { accession_number: 'PERM-SO-01', rack_id: rackId },
+        { accession_number: 'PERM-SO-02', rack_id: rackId },
+      ],
+    },
+  });
+  assert.equal(titleRes.status, 201);
+  const titleId = titleRes.data.id as number;
+
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+
+  // 2) Create Session 1, mark PERM-SO-01 RUSAK_RINGAN and finalize it
+  const so1 = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: petugasToken,
+    body: { opname_date: '2026-09-10', scope_type: 'ALL', ba_number: 'BA-01/2026', team_members: 'Tim Satu' },
+  });
+  assert.equal(so1.status, 201);
+  const so1Id = so1.data.id as number;
+  const so1Code = so1.data.opnameCode as string;
+
+  await ctx.req(`/stock-opnames/${so1Id}/scan`, {
+    method: 'POST',
+    token: petugasToken,
+    body: { code: 'PERM-SO-01', finding: 'RUSAK_RINGAN', physical_damage_detail: 'Jilid renggang' },
+  });
+  const fin1 = await ctx.req(`/stock-opnames/${so1Id}/finalize`, {
+    method: 'POST',
+    token: adminToken,
+    body: { discrepancy_notes: 'Arsip Sesi 1', recommendations: 'Perbaiki jilid', sync_to_catalog: false },
+  });
+  assert.equal(fin1.status, 200);
+
+  // Wait a tiny bit so Session 2 has a strictly newer updated_at
+  await new Promise((r) => setTimeout(r, 25));
+
+  // 3) Create Session 2 later -> Session 1 MUST stay in history while Session 2 becomes latest (Terupdate)
+  const so2 = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: petugasToken,
+    body: { opname_date: '2026-10-15', scope_type: 'ALL', ba_number: 'BA-02/2026', team_members: 'Tim Dua' },
+  });
+  assert.equal(so2.status, 201);
+  const so2Id = so2.data.id as number;
+  const so2Code = so2.data.opnameCode as string;
+
+  await ctx.req(`/stock-opnames/${so2Id}/scan`, {
+    method: 'POST',
+    token: petugasToken,
+    body: { code: 'PERM-SO-02', finding: 'TIDAK_DITEMUKAN', follow_up_plan: 'Cek rak agama' },
+  });
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+
+  const listBoth = await ctx.req('/stock-opnames', { token: petugasToken });
+  assert.equal(listBoth.status, 200);
+  assert.equal(listBoth.data.stock_opnames.length, 2);
+  assert.equal(listBoth.data.stock_opnames[0].id, so2Id);
+  assert.equal(listBoth.data.stock_opnames[0].is_latest, true);
+  assert.equal(listBoth.data.stock_opnames[1].id, so1Id);
+  assert.equal(listBoth.data.stock_opnames[1].is_latest, false);
+
+  // Verify Session 1 remains printable anytime (detail + items intact)
+  const detailSo1 = await ctx.req(`/stock-opnames/${so1Id}`, { token: petugasToken });
+  assert.equal(detailSo1.status, 200);
+  assert.equal(detailSo1.data.damaged_items.length, 1);
+  assert.equal(detailSo1.data.stock_opname.status, 'DISAHKAN');
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === so1Code));
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === so2Code));
+  assert.ok((gasStore.values.Rekap_Stock_Opname || []).some((r) => r[0] === so2Code));
+
+  // 4) Even if Stock_Opname rows are cleared in Google Sheets, pulling MUST NOT auto-delete local Stock Opname sessions!
+  gasStore.values.Stock_Opname = [gasStore.values.Stock_Opname[0]];
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+
+  const listAfterSheetWipe = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(listAfterSheetWipe.data.stock_opnames.length, 2, 'Stock Opname history must NEVER auto-delete on sync');
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === so1Code), 'Sync pushes preserved history back');
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === so2Code));
+
+  // 5) Promote Session 1 as Sesi Terupdate via POST /stock-opnames/:id/set-latest -> switches active latest in UI & Sheets
+  await new Promise((r) => setTimeout(r, 25));
+  const promoteSo1 = await ctx.req(`/stock-opnames/${so1Id}/set-latest`, {
+    method: 'POST',
+    token: petugasToken,
+    body: { refresh_from_catalog: false },
+  });
+  assert.equal(promoteSo1.status, 200);
+  assert.equal(promoteSo1.data.stock_opname.is_latest, true);
+  assert.ok((gasStore.values.Rekap_Stock_Opname || []).some((r) => r[0] === so1Code));
+  assert.ok((gasStore.values.Daftar_Buku_Rusak || []).some((r) => String(r[1]) === so1Code && String(r[3]) === 'PERM-SO-01'));
+
+  // 6) Add a 3rd copy to catalog, then refresh Session 2 from catalog & make it Terupdate again
+  await new Promise((r) => setTimeout(r, 25));
+  const addCopyRes = await ctx.req('/catalog/copies', {
+    method: 'POST',
+    token: adminToken,
+    body: { title_id: titleId, accession_number: 'PERM-SO-03', rack_id: rackId },
+  });
+  assert.equal(addCopyRes.status, 201);
+
+  const refreshSo2 = await ctx.req(`/stock-opnames/${so2Id}/set-latest`, {
+    method: 'POST',
+    token: petugasToken,
+    body: { refresh_from_catalog: true },
+  });
+  assert.equal(refreshSo2.status, 200);
+  assert.equal(refreshSo2.data.addedCount, 1);
+  assert.equal(refreshSo2.data.stock_opname.total_expected, 3);
+  assert.equal(refreshSo2.data.stock_opname.is_latest, true);
+  assert.ok((gasStore.values.Rekap_Stock_Opname || []).some((r) => r[0] === so2Code));
+  assert.ok((gasStore.values.Daftar_Buku_Hilang || []).some((r) => String(r[1]) === so2Code && String(r[3]) === 'PERM-SO-02'));
+
+  // 7) Cold-start / fresh DB pull from Sheets restores saved Stock_Opname history & Daftar_Buku_Hilang items
+  ctx.db.prepare('DELETE FROM stock_opnames').run();
+  ctx.db.prepare("DELETE FROM library_settings WHERE key IN ('google_sheets_last_baseline', 'google_sheets_row_hashes')").run();
+  const coldPull = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'pull' },
+  });
+  assert.equal(coldPull.status, 200, JSON.stringify(coldPull.data));
+  const restoredList = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(restoredList.data.stock_opnames.length, 2);
+  const restoredSo2 = restoredList.data.stock_opnames.find((s: any) => s.opname_code === so2Code);
+  assert.ok(restoredSo2);
+  const restoredSo2Detail = await ctx.req(`/stock-opnames/${restoredSo2.id}`, { token: adminToken });
+  assert.equal(restoredSo2Detail.data.missing_items.length, 1);
+  assert.equal(restoredSo2Detail.data.missing_items[0].accession_number_snapshot, 'PERM-SO-02');
+
+  // 8) Manual deletion via Hapus Sesi works for Petugas & removes only the chosen session
+  const restoredSo1 = restoredList.data.stock_opnames.find((s: any) => s.opname_code === so1Code);
+  const delSo1 = await ctx.req(`/stock-opnames/${restoredSo1.id}`, {
+    method: 'DELETE',
+    token: petugasToken,
+  });
+  assert.equal(delSo1.status, 200);
+  const afterManualDelete = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(afterManualDelete.data.stock_opnames.length, 1);
+  assert.equal(afterManualDelete.data.stock_opnames[0].opname_code, so2Code);
+  assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === so1Code));
+});
+
 
 
 

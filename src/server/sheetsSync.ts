@@ -6,6 +6,7 @@ import { writeAuditLog } from './audit.ts';
 import { cleanStr } from './security.ts';
 import {
   buildOpnameRecap,
+  getSchoolPrintDefaults,
   isDamagedFinding,
   lookupLastBorrowerSnapshot,
   normalizeDamageCategory,
@@ -766,7 +767,11 @@ function buildExportPayloads(db: DatabaseSync): Record<SipusTabName, Array<Array
     .prepare('SELECT code, name, max_loans, loan_days, max_extensions, extension_days, can_borrow_reference FROM member_types WHERE is_active = 1 ORDER BY id ASC')
     .all() as Array<Record<string, any>>;
 
-  const stockOpnames = db.prepare('SELECT * FROM stock_opnames ORDER BY id DESC').all() as Array<Record<string, any>>;
+  const stockOpnames = db
+    .prepare(
+      "SELECT * FROM stock_opnames ORDER BY replace(replace(COALESCE(NULLIF(updated_at, ''), created_at), 'T', ' '), 'Z', '') DESC, id DESC"
+    )
+    .all() as Array<Record<string, any>>;
   const latestOpname = stockOpnames[0];
   let rekapOpnameRows: Array<Array<string | number>> = [];
   let damagedSheetRows: Array<Array<string | number>> = [];
@@ -812,8 +817,8 @@ function buildExportPayloads(db: DatabaseSync): Record<SipusTabName, Array<Array
                   END
                 ) as publisher_year
          FROM stock_opname_items soi
-         JOIN book_copies bc ON bc.id = soi.copy_id
-         JOIN book_titles t ON t.id = bc.title_id
+         LEFT JOIN book_copies bc ON bc.id = soi.copy_id
+         LEFT JOIN book_titles t ON t.id = bc.title_id
          WHERE soi.opname_id = ?
          ORDER BY soi.accession_number_snapshot ASC`
       )
@@ -1555,7 +1560,9 @@ function doPost(e) {
     if (payload.action === 'set_auto_sync') {
       var props = PropertiesService.getScriptProperties();
       props.setProperty('SIPUS_AUTO_SYNC_ON_CHANGE', payload.enabled === false ? '0' : '1');
-      var trigSet = ensureSipusAutoTriggers_(payload.enabled !== false);
+      var trigSet = payload.enabled === false
+        ? { installed: props.getProperty('SIPUS_TRIGGERS_INSTALLED') === '1' }
+        : ensureSipusAutoTriggers_(false);
       return jsonOut_({
         ok: true,
         autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
@@ -1935,6 +1942,7 @@ export async function resolveSyncTarget(
 }
 
 const timedResumeTimers = new WeakMap<DatabaseSync, ReturnType<typeof setTimeout>>();
+const autoResumeInFlightByDb = new WeakMap<DatabaseSync, Promise<unknown>>();
 
 export function hasActiveStockOpnameSession(db: DatabaseSync): boolean {
   try {
@@ -1952,6 +1960,36 @@ export function cancelTimedAutoSyncResume(db: DatabaseSync) {
   }
 }
 
+function runAutoResumeAfterPauseOnce(
+  db: DatabaseSync,
+  mode: SyncMode,
+  actorUsername = 'auto-resume'
+): Promise<unknown> {
+  const existing = autoResumeInFlightByDb.get(db);
+  if (existing) return existing;
+
+  const task = (async () => {
+    try {
+      if (mode !== 'oauth' && hasPendingLocalChanges(db)) {
+        await syncMutationToSheetsNow(db, actorUsername);
+      }
+      if (mode === 'apps_script') {
+        await Promise.race([
+          setAppsScriptAutoSyncRemote(db, true, actorUsername),
+          new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+        ]);
+      }
+    } catch {
+      // Ignore transient/shutdown errors during background resume
+    } finally {
+      autoResumeInFlightByDb.delete(db);
+    }
+  })();
+
+  autoResumeInFlightByDb.set(db, task);
+  return task;
+}
+
 export function scheduleTimedAutoSyncResume(
   db: DatabaseSync,
   pausedUntilMs: number,
@@ -1965,8 +2003,13 @@ export function scheduleTimedAutoSyncResume(
     void (async () => {
       try {
         const st = getSheetsIntegrationStatus(db);
-        if (st.connected && st.autoSync && hasPendingLocalChanges(db) && st.mode !== 'oauth') {
-          await syncMutationToSheetsNow(db, actorUsername);
+        const pending = autoResumeInFlightByDb.get(db);
+        if (pending) {
+          await pending;
+          return;
+        }
+        if (st.connected && st.autoSync) {
+          await runAutoResumeAfterPauseOnce(db, st.mode, actorUsername);
         }
       } catch {
         // Ignore if database already closed during shutdown/tests
@@ -2115,12 +2158,7 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
     scheduleTimedAutoSyncResume(db, Date.parse(pauseState.pausedUntil), 'auto-resume');
   }
   if (connected && pauseState.justExpired) {
-    if (mode === 'apps_script') {
-      void setAppsScriptAutoSyncRemote(db, true, 'auto-resume');
-    }
-    if (mode !== 'oauth' && hasPendingLocalChanges(db)) {
-      void syncMutationToSheetsNow(db, 'auto-resume').catch(() => {});
-    }
+    void runAutoResumeAfterPauseOnce(db, mode, 'auto-resume');
   }
 
   const autoSync = connected ? pauseState.autoSyncEnabled : false;
@@ -2492,7 +2530,7 @@ async function pullTargetUnlocked(
   );
 
   const lastPullHash = getSettingValue(db, 'google_sheets_last_pull_hash');
-  if (lastPullHash === rawHash && !(hasMissingTabInBase && !dirtyFlag)) {
+  if (!options?.isInitialConnectPull && lastPullHash === rawHash && !(hasMissingTabInBase && !dirtyFlag)) {
     setSettingValue(db, 'google_sheets_last_error', '');
     return { changed: false, updatedCount: 0, insertedCount: 0, deletedCount: 0, syncedAt: new Date().toISOString() };
   }
@@ -3656,35 +3694,110 @@ async function pullTargetUnlocked(
       }
     }
 
-    // 11c. Stock_Opname, Daftar_Buku_Rusak & Daftar_Buku_Hilang (Sinkronisasi 2 Arah)
+    // 11c. Stock_Opname, Daftar_Buku_Rusak & Daftar_Buku_Hilang (Sinkronisasi 2 Arah — Riwayat TIDAK pernah dihapus otomatis)
+    const restoredOpnameByCode = new Map<string, number>();
+    const printDefaults = getSchoolPrintDefaults(db);
     for (const row of sheetMap.Stock_Opname || []) {
       const idNum = Number(row.id);
-      if (!Number.isInteger(idNum) || idNum <= 0) continue;
+      const opnameCode = cleanStr(row.opname_code, 60);
+      if (!Number.isInteger(idNum) || idNum <= 0 || !opnameCode) continue;
       if (locallyDeleted.Stock_Opname.has(String(idNum))) continue;
       presentStockOpnameIds.add(idNum);
       if (locallyEdited.Stock_Opname.has(String(idNum))) continue;
-      const existing = db.prepare('SELECT * FROM stock_opnames WHERE id = ?').get(idNum) as Record<string, any> | undefined;
-      if (!existing) continue;
-      const opnameDate = normalizeSheetDate(row.opname_date, existing.opname_date);
+      const existing = db
+        .prepare('SELECT * FROM stock_opnames WHERE id = ? OR opname_code = ? LIMIT 1')
+        .get(idNum, opnameCode) as Record<string, any> | undefined;
+      const opnameDate = normalizeSheetDate(row.opname_date, existing?.opname_date || new Date().toISOString().slice(0, 10));
       const baNumber = cleanStr(row.ba_number, 100);
-      const academicYear = cleanStr(row.academic_year, 30) || existing.academic_year;
-      const teamMembers = cleanStr(row.team_members, 250) || existing.team_members;
-      if (
-        existing.opname_date !== opnameDate ||
-        (existing.ba_number || '') !== baNumber ||
-        (existing.academic_year || '') !== academicYear ||
-        (existing.team_members || '') !== teamMembers
-      ) {
+      const academicYear = cleanStr(row.academic_year, 30) || existing?.academic_year || printDefaults.academicYear;
+      const teamMembers = cleanStr(row.team_members, 250) || existing?.team_members || actorUsername;
+      const rawStatus = cleanStr(row.status, 30).toUpperCase();
+      const rowStatus: 'BERJALAN' | 'MENUNGGU_PENGESAHAN' | 'DISAHKAN' =
+        rawStatus === 'DISAHKAN' || rawStatus === 'MENUNGGU_PENGESAHAN' ? rawStatus : 'BERJALAN';
+      const approvedBy = cleanStr(row.approved_by, 120) || null;
+
+      if (!existing) {
+        const rawScope = cleanStr(row.scope_type, 20).toUpperCase();
+        const scopeType: 'ALL' | 'RAK' | 'DDC' =
+          rawScope === 'RAK' || rawScope === 'DDC' ? rawScope : 'ALL';
+        const scopeLabel = cleanStr(row.scope_label, 140) || 'Seluruh Koleksi';
+        const totExpected = parseSheetMoneyInt(row.total_expected, 0);
+        const totFound = parseSheetMoneyInt(row.total_found, 0);
+        const totMinor = parseSheetMoneyInt(row.total_minor_damage, 0);
+        const totBorrowed = parseSheetMoneyInt(row.total_borrowed, 0);
+        const totHeavy = parseSheetMoneyInt(row.total_heavy_damage, 0);
+        const totMissing = parseSheetMoneyInt(row.total_missing, 0);
+        const totDamaged = totMinor + totHeavy;
         db.prepare(
-          'UPDATE stock_opnames SET opname_date = ?, ba_number = ?, academic_year = ?, team_members = ? WHERE id = ?'
-        ).run(opnameDate, baNumber, academicYear, teamMembers, existing.id);
-        updatedCount++;
+          `INSERT INTO stock_opnames (
+             id, opname_code, opname_date, scope_type, scope_value, scope_label,
+             ba_number, academic_year, headmaster_name, head_library_name,
+             executor_name, team_members, total_expected, total_found, total_minor_damage,
+             total_borrowed, total_heavy_damage, total_missing, total_damaged,
+             status, approved_by, approved_at, created_by, updated_at
+           ) VALUES (?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        ).run(
+          idNum,
+          opnameCode,
+          opnameDate,
+          scopeType,
+          scopeLabel,
+          baNumber,
+          academicYear,
+          printDefaults.headmasterName,
+          printDefaults.headLibraryName,
+          teamMembers,
+          teamMembers,
+          totExpected,
+          totFound,
+          totMinor,
+          totBorrowed,
+          totHeavy,
+          totMissing,
+          totDamaged,
+          rowStatus,
+          approvedBy,
+          rowStatus === 'DISAHKAN' ? `${opnameDate} 00:00:00` : null,
+          teamMembers,
+          `${opnameDate} 00:00:00`
+        );
+        restoredOpnameByCode.set(opnameCode, idNum);
+        insertedCount++;
+      } else {
+        presentStockOpnameIds.add(Number(existing.id));
+        const shouldApprove = rowStatus === 'DISAHKAN' && existing.status !== 'DISAHKAN';
+        if (
+          existing.opname_date !== opnameDate ||
+          (existing.ba_number || '') !== baNumber ||
+          (existing.academic_year || '') !== academicYear ||
+          (existing.team_members || '') !== teamMembers ||
+          shouldApprove
+        ) {
+          db.prepare(
+            `UPDATE stock_opnames
+             SET opname_date = ?, ba_number = ?, academic_year = ?, team_members = ?,
+                 status = ?, approved_by = ?, approved_at = COALESCE(approved_at, CASE WHEN ? = 'DISAHKAN' THEN datetime('now') ELSE NULL END)
+             WHERE id = ?`
+          ).run(
+            opnameDate,
+            baNumber,
+            academicYear,
+            teamMembers,
+            shouldApprove ? 'DISAHKAN' : existing.status,
+            shouldApprove ? approvedBy : existing.approved_by,
+            shouldApprove ? 'DISAHKAN' : existing.status,
+            existing.id
+          );
+          updatedCount++;
+        }
       }
     }
 
-    const latestSoRow = db.prepare('SELECT id, opname_code, status FROM stock_opnames ORDER BY id DESC LIMIT 1').get() as
-      | { id: number; opname_code: string; status: string }
-      | undefined;
+    const latestSoRow = db
+      .prepare(
+        "SELECT id, opname_code, status FROM stock_opnames ORDER BY replace(replace(COALESCE(NULLIF(updated_at, ''), created_at), 'T', ' '), 'Z', '') DESC, id DESC LIMIT 1"
+      )
+      .get() as { id: number; opname_code: string; status: string } | undefined;
 
     for (const row of sheetMap.Daftar_Buku_Rusak || []) {
       const idNum = Number(row.id);
@@ -3699,7 +3812,85 @@ async function pullTargetUnlocked(
              WHERE soi.id = ?`
           )
           .get(idNum) as Record<string, any> | undefined;
-        if (!cur || cur.op_status === 'DISAHKAN') continue;
+        if (!cur) {
+          const targetOpCode = cleanStr(row.opname_code, 60);
+          const restoredId = restoredOpnameByCode.get(targetOpCode);
+          const code = cleanStr(row.barcode_eksemplar, 80);
+          if (restoredId && code) {
+            const copyRow = db
+              .prepare(
+                `SELECT bc.id, bc.accession_number, bc.barcode, bc.status as copy_status,
+                        t.title, t.author, t.publisher, t.publish_year, t.ddc_class, COALESCE(r.code, '') as rack_code
+                 FROM book_copies bc
+                 JOIN book_titles t ON t.id = bc.title_id
+                 LEFT JOIN racks r ON r.id = bc.rack_id
+                 WHERE UPPER(bc.accession_number) = UPPER(?) OR UPPER(bc.barcode) = UPPER(?)
+                 LIMIT 1`
+              )
+              .get(code, code) as Record<string, any> | undefined;
+            if (copyRow) {
+              const rawCat = cleanStr(row.kategori_kerusakan, 40);
+              const nextFinding = rawCat.toLowerCase().includes('ringan') ? 'RUSAK_RINGAN' : 'RUSAK_BERAT';
+              const nextCategory = normalizeDamageCategory(nextFinding, rawCat);
+              const nextDetail = cleanStr(row.detail_kerusakan_fisik, 300);
+              const nextPlan = cleanStr(row.rencana_tindak_lanjut, 300);
+              const pubYear = cleanStr(row.penerbit_tahun, 120) || [copyRow.publisher, copyRow.publish_year].filter(Boolean).join(' / ') || '-';
+              const idTaken = db.prepare('SELECT 1 FROM stock_opname_items WHERE id = ?').get(idNum);
+              if (idTaken) {
+                db.prepare(
+                  `INSERT INTO stock_opname_items (
+                     opname_id, copy_id, accession_number_snapshot, barcode_snapshot, ddc_class_snapshot,
+                     title_snapshot, author_snapshot, publisher_year_snapshot, rack_code_snapshot,
+                     finding, damage_category, physical_damage_detail, follow_up_plan, last_system_status, checked_by
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                ).run(
+                  restoredId,
+                  copyRow.id,
+                  copyRow.accession_number,
+                  copyRow.barcode || copyRow.accession_number,
+                  cleanStr(row.no_klasifikasi_ddc, 40) || copyRow.ddc_class || '',
+                  cleanStr(row.judul_buku, 200) || copyRow.title,
+                  cleanStr(row.pengarang, 120) || copyRow.author || '-',
+                  pubYear,
+                  copyRow.rack_code || '',
+                  nextFinding,
+                  nextCategory,
+                  nextDetail,
+                  nextPlan,
+                  copyRow.copy_status || 'TERSEDIA',
+                  `${actorUsername} (Sheets)`
+                );
+              } else {
+                db.prepare(
+                  `INSERT INTO stock_opname_items (
+                     id, opname_id, copy_id, accession_number_snapshot, barcode_snapshot, ddc_class_snapshot,
+                     title_snapshot, author_snapshot, publisher_year_snapshot, rack_code_snapshot,
+                     finding, damage_category, physical_damage_detail, follow_up_plan, last_system_status, checked_by
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+                ).run(
+                  idNum,
+                  restoredId,
+                  copyRow.id,
+                  copyRow.accession_number,
+                  copyRow.barcode || copyRow.accession_number,
+                  cleanStr(row.no_klasifikasi_ddc, 40) || copyRow.ddc_class || '',
+                  cleanStr(row.judul_buku, 200) || copyRow.title,
+                  cleanStr(row.pengarang, 120) || copyRow.author || '-',
+                  pubYear,
+                  copyRow.rack_code || '',
+                  nextFinding,
+                  nextCategory,
+                  nextDetail,
+                  nextPlan,
+                  copyRow.copy_status || 'TERSEDIA',
+                  `${actorUsername} (Sheets)`
+                );
+              }
+            }
+          }
+          continue;
+        }
+        if (cur.op_status === 'DISAHKAN') continue;
         const rawCat = cleanStr(row.kategori_kerusakan, 40);
         const nextFinding = rawCat.toLowerCase().includes('ringan') ? 'RUSAK_RINGAN' : 'RUSAK_BERAT';
         const nextCategory = normalizeDamageCategory(nextFinding, rawCat);
@@ -3767,7 +3958,78 @@ async function pullTargetUnlocked(
              WHERE soi.id = ?`
           )
           .get(idNum) as Record<string, any> | undefined;
-        if (!cur || cur.op_status === 'DISAHKAN') continue;
+        if (!cur) {
+          const targetOpCode = cleanStr(row.opname_code, 60);
+          const restoredId = restoredOpnameByCode.get(targetOpCode);
+          const code = cleanStr(row.barcode_eksemplar, 80);
+          if (restoredId && code) {
+            const copyRow = db
+              .prepare(
+                `SELECT bc.id, bc.accession_number, bc.barcode, bc.status as copy_status,
+                        t.title, t.author, t.publisher, t.publish_year, t.ddc_class, COALESCE(r.code, '') as rack_code
+                 FROM book_copies bc
+                 JOIN book_titles t ON t.id = bc.title_id
+                 LEFT JOIN racks r ON r.id = bc.rack_id
+                 WHERE UPPER(bc.accession_number) = UPPER(?) OR UPPER(bc.barcode) = UPPER(?)
+                 LIMIT 1`
+              )
+              .get(code, code) as Record<string, any> | undefined;
+            if (copyRow) {
+              const nextBorrower = cleanStr(row.peminjam_terakhir, 200) || lookupLastBorrowerSnapshot(db, Number(copyRow.id));
+              const nextPlan = cleanStr(row.keterangan_tindak_lanjut, 300);
+              const pubYear = cleanStr(row.penerbit_tahun, 120) || [copyRow.publisher, copyRow.publish_year].filter(Boolean).join(' / ') || '-';
+              const idTaken = db.prepare('SELECT 1 FROM stock_opname_items WHERE id = ?').get(idNum);
+              if (idTaken) {
+                db.prepare(
+                  `INSERT INTO stock_opname_items (
+                     opname_id, copy_id, accession_number_snapshot, barcode_snapshot, ddc_class_snapshot,
+                     title_snapshot, author_snapshot, publisher_year_snapshot, rack_code_snapshot,
+                     finding, damage_category, last_system_status, last_borrower_snapshot, follow_up_plan, checked_by
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'TIDAK_DITEMUKAN', '', ?, ?, ?, ?)`
+                ).run(
+                  restoredId,
+                  copyRow.id,
+                  copyRow.accession_number,
+                  copyRow.barcode || copyRow.accession_number,
+                  cleanStr(row.no_klasifikasi_ddc, 40) || copyRow.ddc_class || '',
+                  cleanStr(row.judul_buku, 200) || copyRow.title,
+                  cleanStr(row.pengarang, 120) || copyRow.author || '-',
+                  pubYear,
+                  copyRow.rack_code || '',
+                  cleanStr(row.status_terakhir_di_sistem, 40) || copyRow.copy_status || 'TERSEDIA',
+                  nextBorrower,
+                  nextPlan,
+                  `${actorUsername} (Sheets)`
+                );
+              } else {
+                db.prepare(
+                  `INSERT INTO stock_opname_items (
+                     id, opname_id, copy_id, accession_number_snapshot, barcode_snapshot, ddc_class_snapshot,
+                     title_snapshot, author_snapshot, publisher_year_snapshot, rack_code_snapshot,
+                     finding, damage_category, last_system_status, last_borrower_snapshot, follow_up_plan, checked_by
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'TIDAK_DITEMUKAN', '', ?, ?, ?, ?)`
+                ).run(
+                  idNum,
+                  restoredId,
+                  copyRow.id,
+                  copyRow.accession_number,
+                  copyRow.barcode || copyRow.accession_number,
+                  cleanStr(row.no_klasifikasi_ddc, 40) || copyRow.ddc_class || '',
+                  cleanStr(row.judul_buku, 200) || copyRow.title,
+                  cleanStr(row.pengarang, 120) || copyRow.author || '-',
+                  pubYear,
+                  copyRow.rack_code || '',
+                  cleanStr(row.status_terakhir_di_sistem, 40) || copyRow.copy_status || 'TERSEDIA',
+                  nextBorrower,
+                  nextPlan,
+                  `${actorUsername} (Sheets)`
+                );
+              }
+            }
+          }
+          continue;
+        }
+        if (cur.op_status === 'DISAHKAN') continue;
         const nextBorrower = cleanStr(row.peminjam_terakhir, 200) || lookupLastBorrowerSnapshot(db, Number(cur.copy_id));
         const nextPlan = cleanStr(row.keterangan_tindak_lanjut, 300);
         if (
@@ -3858,12 +4120,11 @@ async function pullTargetUnlocked(
       }
     }
 
-    if (validHeaderTabs.has('Stock_Opname') && !options?.isInitialConnectPull) {
-      for (const so of db.prepare('SELECT id FROM stock_opnames').all() as Array<{ id: number }>) {
-        if (!presentStockOpnameIds.has(so.id) && shouldDeleteMissingKey('Stock_Opname', String(so.id))) {
-          db.prepare('DELETE FROM stock_opnames WHERE id = ?').run(so.id);
-          deletedCount++;
-        }
+    // Riwayat Stock Opname TIDAK PERNAH dihapus otomatis saat pull dari Spreadsheet — hanya bisa dihapus manual lewat tombol Hapus Sesi.
+    if (validHeaderTabs.has('Stock_Opname') && !options?.isInitialConnectPull && !options?.skipPushBack) {
+      const localOpnames = db.prepare('SELECT id FROM stock_opnames').all() as Array<{ id: number }>;
+      if (localOpnames.some((so) => !presentStockOpnameIds.has(so.id))) {
+        needPushBackFromStockOpname = true;
       }
     }
 
@@ -4706,14 +4967,18 @@ export async function resumeAndSyncAfterStockOpname(
     };
   }
 
+  // Ensure Stock Opname changes (sessions, items, damage/missing sheets, and catalog copy updates)
+  // are treated as pending and pushed cleanly BEFORE enabling GAS triggers remotely (avoids GAS LockService contention).
+  setSettingValue(db, 'google_sheets_dirty', '1', actorUsername || 'stock-opname-resume');
+  const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken);
+
   if (preStatus.mode === 'apps_script') {
     await Promise.race([
       setAppsScriptAutoSyncRemote(db, true, actorUsername),
-      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
     ]);
   }
 
-  const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken);
   return {
     status: getSheetsIntegrationStatus(db),
     sheetsSync,

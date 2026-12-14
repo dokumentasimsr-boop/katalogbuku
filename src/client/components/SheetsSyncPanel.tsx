@@ -147,7 +147,14 @@ export function SheetsSyncPanel({
         .catch(() => {});
     }
     const unsub = subscribeGoogleAuth(setGoogleAuth);
-    const onStatusChange = () => loadStatus();
+    const onStatusChange = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ sheetsStatus?: SheetsStatusData }>)?.detail;
+      if (detail?.sheetsStatus) {
+        setStatus(detail.sheetsStatus);
+      } else {
+        loadStatus();
+      }
+    };
     window.addEventListener('sipus:sheets-status-changed', onStatusChange);
     return () => {
       unsub();
@@ -155,8 +162,10 @@ export function SheetsSyncPanel({
     };
   }, [canManage]);
 
-  const notifyGlobalStatus = (manualResume = false) => {
-    window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume } }));
+  const notifyGlobalStatus = (manualResume = false, nextStatus?: SheetsStatusData) => {
+    window.dispatchEvent(
+      new CustomEvent('sipus:sheets-status-changed', { detail: { manualResume, sheetsStatus: nextStatus } })
+    );
   };
 
   useEffect(() => {
@@ -164,23 +173,36 @@ export function SheetsSyncPanel({
       setRemainingPauseSeconds(0);
       return;
     }
-    const targetMs = Date.parse(status.autoSyncPausedUntil);
+    const serverRemaining = Number(status.autoSyncPauseRemainingSeconds || 0);
+    const parsedTarget = Date.parse(status.autoSyncPausedUntil);
+    const targetMs =
+      Number.isFinite(serverRemaining) && serverRemaining > 0
+        ? Date.now() + serverRemaining * 1000
+        : parsedTarget;
     if (!Number.isFinite(targetMs)) {
       setRemainingPauseSeconds(0);
       return;
     }
+    let expiredHandled = false;
     const updateTick = () => {
       const rem = Math.max(0, Math.ceil((targetMs - Date.now()) / 1000));
       setRemainingPauseSeconds(rem);
-      if (rem === 0) {
-        loadStatus();
-        notifyGlobalStatus(false);
+      if (rem === 0 && !expiredHandled) {
+        expiredHandled = true;
+        apiRequest<SheetsStatusData>('/sheets/status')
+          .then((fresh) => {
+            setStatus(fresh);
+            if (fresh.autoSync) {
+              notifyGlobalStatus(false, fresh);
+            }
+          })
+          .catch(() => {});
       }
     };
     updateTick();
     const timer = window.setInterval(updateTick, 1000);
     return () => window.clearInterval(timer);
-  }, [status.autoSyncPaused, status.autoSyncPausedUntil]);
+  }, [status.autoSyncPaused, status.autoSyncPausedUntil, status.autoSyncPauseRemainingSeconds]);
 
   const handleCopyScript = async () => {
     if (!scriptTemplate?.scriptCode) return;
