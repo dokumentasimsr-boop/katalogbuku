@@ -43,6 +43,35 @@ export function exportToXlsx(
   }
 }
 
+export function exportToXlsxMulti(
+  filename: string,
+  sheets: Array<{
+    sheetName: string;
+    headers: string[];
+    rows: Array<Array<string | number | null | undefined>>;
+  }>,
+  auditLabel?: string
+) {
+  const wb = XLSX.utils.book_new();
+  const usedNames = new Set<string>();
+  for (const sheet of sheets) {
+    const data = [sheet.headers, ...sheet.rows.map((r) => r.map((c) => neutralizeFormula(c ?? '')))];
+    const ws = XLSX.utils.aoa_to_sheet(data);
+    let safeName = (sheet.sheetName || 'Data').slice(0, 31);
+    let suffix = 2;
+    while (usedNames.has(safeName.toLowerCase())) {
+      const tag = `_${suffix++}`;
+      safeName = `${(sheet.sheetName || 'Data').slice(0, 31 - tag.length)}${tag}`;
+    }
+    usedNames.add(safeName.toLowerCase());
+    XLSX.utils.book_append_sheet(wb, ws, safeName);
+  }
+  XLSX.writeFile(wb, filename.endsWith('.xlsx') ? filename : `${filename}.xlsx`);
+  if (auditLabel) {
+    apiRequest('/reports/audit-export', { method: 'POST', json: { report_name: auditLabel, format: 'XLSX' } }).catch(() => {});
+  }
+}
+
 export function exportToPdf(
   filename: string,
   title: string,

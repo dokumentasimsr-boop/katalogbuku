@@ -5687,6 +5687,517 @@ test('29. Deleted Stock Opname Sessions Never Resurrect Across Pull, Paused Sync
   assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === soBCode));
 });
 
+test('Fast Sync Optimization: Partial-Tab Push, Raw-Hash Delta Pull, & Inline Auto-Sync Resume', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const cryptoMod = await import('node:crypto');
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-fast-sync-test/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+    autoSyncOnChange: boolean;
+  } = {
+    spreadsheetId: 'sheet_fast_001',
+    title: 'SIPUS Fast Sync Test',
+    values: {},
+    autoSyncOnChange: true,
+  };
+
+  const pushedTabBatches: string[][] = [];
+  const pullKnownHashCounts: number[] = [];
+  const pullUnchangedReturnedCounts: number[] = [];
+  const actionLog: string[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith(gasUrl)) {
+      return origFetch(input, init);
+    }
+    const payload = JSON.parse(String(init?.body || '{}'));
+    actionLog.push(String(payload.action || 'push'));
+
+    if (payload.action === 'set_auto_sync') {
+      gasStore.autoSyncOnChange = payload.enabled !== false;
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          autoSyncOnChange: gasStore.autoSyncOnChange,
+          triggersInstalled: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      const knownRawHashes: Record<string, string> =
+        payload.knownRawHashes && typeof payload.knownRawHashes === 'object' ? payload.knownRawHashes : {};
+      pullKnownHashCounts.push(Object.keys(knownRawHashes).length);
+
+      let unchangedCount = 0;
+      const valueRanges = tabs.map((tab) => {
+        const rows = gasStore.values[tab] || [];
+        const rawHash = cryptoMod.createHash('sha256').update(JSON.stringify(rows), 'utf8').digest('hex');
+        if (knownRawHashes[tab] && knownRawHashes[tab] === rawHash) {
+          unchangedCount++;
+          return { range: `${tab}!A1`, unchanged: true, rawHash };
+        }
+        return { range: `${tab}!A:ZZ`, values: rows, rawHash };
+      });
+      pullUnchangedReturnedCounts.push(unchangedCount);
+
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          autoSyncOnChange: gasStore.autoSyncOnChange,
+          triggersInstalled: true,
+          valueRanges,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const data = payload.data || {};
+    const pushedKeys = Object.keys(data);
+    pushedTabBatches.push(pushedKeys);
+    for (const [tab, rows] of Object.entries(data)) {
+      gasStore.values[tab] = rows as unknown[][];
+    }
+    if (payload.enableAutoSyncOnChange === true) {
+      gasStore.autoSyncOnChange = true;
+    }
+
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        autoSyncOnChange: gasStore.autoSyncOnChange,
+        triggersInstalled: true,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminfast30', full_name: 'Admin Fast Sync', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Verify generated Apps Script template contains delta & batch optimizations
+  const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
+  assert.equal(tplRes.status, 200);
+  const codeGs = String(tplRes.data.scriptCode || '');
+  assert.ok(codeGs.includes('knownRawHashes'), 'Code.gs should support knownRawHashes delta pull');
+  assert.ok(codeGs.includes('SIPUS_TRIG_OK'), 'Code.gs should cache trigger verification');
+  assert.ok(codeGs.includes('setProperties(propUpdates'), 'Code.gs should batch script property updates');
+  assert.ok(codeGs.includes('enableAutoSyncOnChange'), 'Code.gs should support inline auto-sync re-enable');
+
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Matematika Cepat',
+      author: 'Budi Santoso',
+      ddc_class: '510',
+      copies: [{ accession_number: 'FST-001', rack_id: rackId }],
+    },
+  });
+
+  // Connect pushes all 18 tabs initially
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+  assert.equal(pushedTabBatches[0].length, 18);
+
+  // Warm raw hash cache via an initial sync-auto check (1 pull, 0 unchanged cached yet -> caches all 18 raw hashes)
+  pushedTabBatches.length = 0;
+  pullKnownHashCounts.length = 0;
+  pullUnchangedReturnedCounts.length = 0;
+
+  const warmPull = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(warmPull.status, 200);
+  assert.equal(pullKnownHashCounts[0], 0);
+  assert.equal(pushedTabBatches.length, 0);
+
+  // Subsequent sync-auto pull with no changes uses knownRawHashes for all 18 tabs -> 18 unchanged returned!
+  const cachedPull = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(cachedPull.status, 200);
+  assert.equal(pullKnownHashCounts[1], 18);
+  assert.equal(pullUnchangedReturnedCounts[1], 18);
+  assert.equal(cachedPull.data.changed, false);
+
+  // 1) Mutate ONLY Kunjungan locally -> push must send ONLY ['Kunjungan'], not all 18 tabs!
+  pushedTabBatches.length = 0;
+  const visitRes = await ctx.req('/opac/visits', {
+    method: 'POST',
+    body: {
+      visit_type: 'INDIVIDU',
+      visitor_name: 'Siti Delta Push',
+      gender: 'P',
+      purpose: 'Membaca',
+    },
+  });
+  assert.equal(visitRes.status, 201);
+  assert.equal(pushedTabBatches.length, 1);
+  assert.deepEqual(pushedTabBatches[0], ['Kunjungan'], 'Only Kunjungan tab should be pushed');
+
+  // 2) Mutate ONLY Pengaturan_Profil in Sheet -> pull receives 17 unchanged + 1 full tab & preserves all SQLite data
+  const jamRow = (gasStore.values.Pengaturan_Profil || []).find((r) => r[0] === 'jam_layanan');
+  assert.ok(jamRow);
+  jamRow[1] = 'Senin-Sabtu 07.00-14.00';
+
+  pullKnownHashCounts.length = 0;
+  pullUnchangedReturnedCounts.length = 0;
+  const deltaPull = await ctx.req('/sheets/pull', { method: 'POST', token: adminToken });
+  assert.equal(deltaPull.status, 200);
+  assert.equal(deltaPull.data.changed, true);
+  assert.equal(pullKnownHashCounts[0], 17, 'Kunjungan was invalidated on push, other 17 tabs still cached');
+  assert.equal(pullUnchangedReturnedCounts[0], 16, '16 unmodified cached tabs returned as unchanged: true');
+
+  const visitsCheck = await ctx.req('/visits', { token: adminToken });
+  assert.equal(visitsCheck.data.items.some((v: any) => v.visitor_name === 'Siti Delta Push'), true);
+  const catCheck = await ctx.req('/catalog/titles', { token: adminToken });
+  assert.equal(catCheck.data.items.some((b: any) => b.title === 'Matematika Cepat'), true);
+  const settingRow = ctx.db.prepare("SELECT value FROM library_settings WHERE key = 'jam_layanan'").get() as { value: string };
+  assert.equal(settingRow.value, 'Senin-Sabtu 07.00-14.00');
+
+  // 3) Start Stock Opname with timed pause, scan copy, then finish -> inline enableAutoSyncOnChange avoids extra set_auto_sync call
+  const soRes = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: adminToken,
+    body: { opname_date: '2026-10-15', scope_type: 'ALL', auto_sync_pause_minutes: 15 },
+  });
+  assert.equal(soRes.status, 201);
+  const soId = soRes.data.id as number;
+  assert.equal(gasStore.autoSyncOnChange, false);
+
+  await ctx.req(`/stock-opnames/${soId}/scan`, {
+    method: 'POST',
+    token: adminToken,
+    body: { code: 'FST-001', finding: 'SESUAI' },
+  });
+
+  actionLog.length = 0;
+  pushedTabBatches.length = 0;
+  const finishRes = await ctx.req(`/stock-opnames/${soId}/finalize`, {
+    method: 'POST',
+    token: adminToken,
+    body: { discrepancy_notes: 'Selesai', recommendations: 'OK', sync_to_catalog: true },
+  });
+  assert.equal(finishRes.status, 200);
+  assert.equal(gasStore.autoSyncOnChange, true, 'GAS autoSyncOnChange must be re-enabled inline during finish push');
+  assert.equal(
+    actionLog.includes('set_auto_sync'),
+    false,
+    'No separate set_auto_sync HTTP round-trip needed when push returns autoSyncOnChange: true'
+  );
+  assert.equal(pushedTabBatches.length, 1);
+  assert.ok(pushedTabBatches[0].length < 18, `Expected partial tab push, got ${pushedTabBatches[0].length} tabs`);
+  assert.ok(pushedTabBatches[0].includes('Stock_Opname'));
+  assert.ok(pushedTabBatches[0].includes('Rekap_Stock_Opname'));
+});
+
+test('Full Catalog Export (/catalog/export): Exports ALL >205 Book Titles (including 0-copy titles) & All Copies', async (t) => {
+  const ctx = await startTestServer();
+  t.after(() => ctx.close());
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminexport', full_name: 'Admin Export', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Unauthenticated request must be rejected
+  const unauthExport = await ctx.req('/catalog/export');
+  assert.equal(unauthExport.status, 401);
+
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const catId = master.data.categories[0].id as number;
+  const rackId = master.data.racks[0].id as number;
+  const sourceId = master.data.acquisition_sources[0].id as number;
+
+  // Seed 212 titles (208 with 1 copy each + 4 titles with 0 copies) to exceed the old limit=200 bug
+  ctx.db.exec('BEGIN IMMEDIATE');
+  try {
+    const insTitle = ctx.db.prepare(
+      `INSERT INTO book_titles (isbn, title, author, publisher, publish_year, language, ddc_class, category_id, is_reference_only)
+       VALUES (?, ?, ?, ?, ?, 'Indonesia', '000', ?, 0)`
+    );
+    const insCopy = ctx.db.prepare(
+      `INSERT INTO book_copies (title_id, accession_number, barcode, rack_id, source_id, received_date, price, condition, status)
+       VALUES (?, ?, ?, ?, ?, '2026-01-10', 25000, 'BAIK', 'TERSEDIA')`
+    );
+    for (let i = 1; i <= 212; i++) {
+      const pad = String(i).padStart(4, '0');
+      const r = insTitle.run(`978-602-00-${pad}`, `Buku Uji Ekspor ${pad}`, `Pengarang ${pad}`, 'Pustaka Uji', '2025', catId);
+      const titleId = Number(r.lastInsertRowid);
+      if (i <= 208) {
+        insCopy.run(titleId, `EXP-${pad}`, `BC-${pad}`, rackId, sourceId);
+      }
+    }
+    ctx.db.exec('COMMIT');
+  } catch (err) {
+    ctx.db.exec('ROLLBACK');
+    throw err;
+  }
+
+  // Old paginated endpoint caps copies at 200 and omits 0-copy titles
+  const pagedRes = await ctx.req('/catalog/copies?limit=500&page=1', { token: adminToken });
+  assert.equal(pagedRes.status, 200);
+  assert.equal(pagedRes.data.items.length, 200);
+
+  // New /catalog/export returns ALL 212 titles (including the 4 with 0 copies) and ALL 208 copies
+  const exportRes = await ctx.req('/catalog/export', { token: adminToken });
+  assert.equal(exportRes.status, 200);
+  assert.ok(exportRes.data.titles.length >= 212, `Expected >=212 titles, got ${exportRes.data.titles.length}`);
+  assert.ok(exportRes.data.copies.length >= 208, `Expected >=208 copies, got ${exportRes.data.copies.length}`);
+
+  const zeroCopyTitle = exportRes.data.titles.find((x: any) => x.title === 'Buku Uji Ekspor 0212');
+  assert.ok(zeroCopyTitle, 'Title without copies must still be included in /catalog/export');
+  assert.equal(zeroCopyTitle.total_copies, 0);
+  assert.equal(zeroCopyTitle.available_copies, 0);
+
+  const firstTitle = exportRes.data.titles.find((x: any) => x.title === 'Buku Uji Ekspor 0001');
+  assert.ok(firstTitle);
+  assert.equal(firstTitle.total_copies, 1);
+  assert.equal(firstTitle.accession_numbers, 'EXP-0001');
+});
+
+test('Apps Script GAS3 Single-Round-Trip smart_push & Concurrent Conflict-Pull 3-Way Merge', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const cryptoMod = await import('node:crypto');
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-gas3-smartpush/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_gas3_001',
+    title: 'SIPUS GAS3 Smart Push',
+    values: {},
+  };
+
+  const hashMatrix = (rows: unknown[][] | undefined) => {
+    const clean = (rows || []).map((r) => r.map((c) => (c === null || c === undefined ? '' : String(c))));
+    return cryptoMod.createHash('sha256').update(JSON.stringify(clean), 'utf8').digest('hex');
+  };
+
+  const actionCalls: string[] = [];
+  const pushedTabBatches: string[][] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    const action = String(payload.action || 'push');
+    actionCalls.push(action);
+
+    const buildRanges = (tabs: string[], known: Record<string, string> | null) =>
+      tabs.map((tab) => {
+        const rows = gasStore.values[tab] || [];
+        const rawHash = hashMatrix(rows);
+        if (known && known[tab] && known[tab] === rawHash) {
+          return { range: `${tab}!A:ZZ`, unchanged: true, rawHash };
+        }
+        return { range: `${tab}!A:ZZ`, values: rows, rawHash };
+      });
+
+    if (action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS3',
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+          valueRanges: buildRanges(tabs, payload.knownRawHashes || null),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (action === 'smart_push') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      const known = payload.knownRawHashes && typeof payload.knownRawHashes === 'object' ? payload.knownRawHashes : {};
+      const ranges = buildRanges(tabs, known);
+      const allUnchanged = ranges.length > 0 && ranges.every((vr: any) => vr.unchanged === true);
+      if (!allUnchanged) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            mode: 'conflict_pull',
+            schemaVersion: '2026.12-GAS3',
+            spreadsheetId: gasStore.spreadsheetId,
+            spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+            title: gasStore.title,
+            autoSyncOnChange: true,
+            triggersInstalled: true,
+            valueRanges: ranges,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const data = payload.data || {};
+      const keys = Object.keys(data);
+      pushedTabBatches.push(keys);
+      const newRawHashes: Record<string, string> = {};
+      for (const [tab, rows] of Object.entries(data)) {
+        const stringified = (rows as unknown[][]).map((r) => r.map((c) => (c === null || c === undefined ? '' : String(c))));
+        gasStore.values[tab] = stringified;
+        newRawHashes[tab] = hashMatrix(stringified);
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'pushed',
+          schemaVersion: '2026.12-GAS3',
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+          newRawHashes,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const data = payload.data || {};
+    pushedTabBatches.push(Object.keys(data));
+    const newRawHashes: Record<string, string> = {};
+    for (const [tab, rows] of Object.entries(data)) {
+      const stringified = (rows as unknown[][]).map((r) => r.map((c) => (c === null || c === undefined ? '' : String(c))));
+      gasStore.values[tab] = stringified;
+      newRawHashes[tab] = hashMatrix(stringified);
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        schemaVersion: '2026.12-GAS3',
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        autoSyncOnChange: true,
+        triggersInstalled: true,
+        newRawHashes,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admingas3', full_name: 'Admin GAS3', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Connect -> stores GAS3 schemaVersion + warm newRawHashes for all 18 tabs
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+
+  // Verify Code.gs template includes GAS3 smart_push & trailing blank row trimmer
+  const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
+  assert.ok(String(tplRes.data.scriptCode).includes('smart_push'));
+  assert.ok(String(tplRes.data.scriptCode).includes('trimTrailingEmptyRows_'));
+
+  // 1) Local mutation #1: create a visit -> MUST execute in ONE single smart_push HTTP call!
+  actionCalls.length = 0;
+  pushedTabBatches.length = 0;
+  const visit1 = await ctx.req('/opac/visits', {
+    method: 'POST',
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Andi SmartPush 1', gender: 'L', purpose: 'Membaca' },
+  });
+  assert.equal(visit1.status, 201);
+  assert.deepEqual(actionCalls, ['smart_push'], 'Expected single smart_push call without separate pull + push');
+  assert.deepEqual(pushedTabBatches[0], ['Kunjungan']);
+
+  // 2) Local mutation #2 immediately after: newRawHashes kept rawCache warm -> STILL ONE single smart_push call!
+  actionCalls.length = 0;
+  pushedTabBatches.length = 0;
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  const bookRes = await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Fisika Kuantum GAS3',
+      author: 'Dr. Rini',
+      ddc_class: '530',
+      copies: [{ accession_number: 'GAS3-001', rack_id: rackId }],
+    },
+  });
+  assert.equal(bookRes.status, 201);
+  assert.deepEqual(actionCalls, ['smart_push'], 'Second consecutive edit must also finish in 1 smart_push call');
+  assert.ok(pushedTabBatches[0].includes('Judul_Koleksi'));
+  assert.ok(pushedTabBatches[0].includes('Eksemplar'));
+
+  // 3) Simulate concurrent Sheet edit while App also mutates -> smart_push returns conflict_pull -> 3-way merge!
+  const jamRow = (gasStore.values.Pengaturan_Profil || []).find((r) => r[0] === 'jam_layanan');
+  assert.ok(jamRow);
+  jamRow[1] = 'Senin-Jumat 07.30-15.30';
+
+  actionCalls.length = 0;
+  pushedTabBatches.length = 0;
+  const visit2 = await ctx.req('/opac/visits', {
+    method: 'POST',
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Budi ConflictMerge 2', gender: 'L', purpose: 'Tugas' },
+  });
+  assert.equal(visit2.status, 201);
+  assert.deepEqual(actionCalls, ['smart_push', 'push'], 'conflict_pull reuses smart_push ranges then pushes merged tabs');
+
+  // Verify BOTH Sheet's edit AND App's new visit survived intact!
+  const jamSetting = ctx.db.prepare("SELECT value FROM library_settings WHERE key = 'jam_layanan'").get() as { value: string };
+  assert.equal(jamSetting.value, 'Senin-Jumat 07.30-15.30');
+  const visitsCheck = await ctx.req('/visits', { token: adminToken });
+  assert.equal(visitsCheck.data.items.some((v: any) => v.visitor_name === 'Budi ConflictMerge 2'), true);
+  assert.ok(
+    (gasStore.values.Kunjungan || []).some((r) => String(r[5]) === 'Budi ConflictMerge 2'),
+    'Merged Sheet must contain App visit after conflict_pull push-back'
+  );
+});
+
+
+
 
 
 

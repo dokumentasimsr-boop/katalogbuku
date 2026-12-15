@@ -359,8 +359,12 @@ export function SheetsSyncPanel({
         deletedCount?: number;
         syncedAt: string;
       }>('/sheets/pull', { method: 'POST' });
-      loadStatus();
-      notifyGlobalStatus();
+      apiRequest<SheetsStatusData>('/sheets/status')
+        .then((fresh) => {
+          setStatus(fresh);
+          notifyGlobalStatus(false, fresh);
+        })
+        .catch(() => notifyGlobalStatus());
       if (res.changed) {
         window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: res }));
         onDataUpdated?.();
@@ -386,8 +390,12 @@ export function SheetsSyncPanel({
         autoSyncOnChange: boolean;
         triggerError?: string;
       }>('/sheets/install-triggers', { method: 'POST' });
-      loadStatus();
-      notifyGlobalStatus();
+      apiRequest<SheetsStatusData>('/sheets/status')
+        .then((fresh) => {
+          setStatus(fresh);
+          notifyGlobalStatus(false, fresh);
+        })
+        .catch(() => notifyGlobalStatus());
       if (res.triggersInstalled) {
         showToast('Trigger Auto-Sync real-time pada Spreadsheet berhasil dipasang dan aktif.');
       } else {

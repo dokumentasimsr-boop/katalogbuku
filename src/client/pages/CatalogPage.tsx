@@ -9,7 +9,7 @@ import { useToast } from '../components/ToastContext.tsx';
 import {
   downloadCatalogTemplate,
   exportToCsv,
-  exportToXlsx,
+  exportToXlsxMulti,
   parseSpreadsheetFile,
 } from '../utils/exportUtils.ts';
 
@@ -26,6 +26,7 @@ export function CatalogPage({ user }: { user: AuthUser }) {
   const [total, setTotal] = useState(0);
   const [totalPages, setTotalPages] = useState(1);
   const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
 
   const [categories, setCategories] = useState<Category[]>([]);
   const [racks, setRacks] = useState<Rack[]>([]);
@@ -391,22 +392,120 @@ export function CatalogPage({ user }: { user: AuthUser }) {
   };
 
   const handleExport = async (fmt: 'csv' | 'xlsx') => {
-    const res = await apiRequest<{ items: BookCopy[] }>('/catalog/copies?limit=200&page=1');
-    const headers = ['Nomor Induk', 'ISBN', 'Judul', 'Pengarang', 'DDC', 'Rak', 'Sumber', 'Kondisi', 'Status', 'Harga'];
-    const rows = res.items.map((c) => [
-      c.accession_number,
-      c.isbn || '',
-      c.title || '',
-      c.author || '',
-      c.ddc_class || '',
-      c.rack_code || '',
-      c.source_name || '',
-      c.condition,
-      c.status,
-      c.price,
-    ]);
-    if (fmt === 'csv') exportToCsv('katalog-eksemplar-sipus.csv', headers, rows, 'Katalog Eksemplar');
-    else exportToXlsx('katalog-eksemplar-sipus.xlsx', 'Katalog Eksemplar', headers, rows, 'Katalog Eksemplar');
+    setExporting(true);
+    try {
+      const res = await apiRequest<{
+        titles: Array<BookTitle & { category_code?: string; accession_numbers?: string }>;
+        copies: Array<BookCopy & { category_name?: string }>;
+      }>('/catalog/export');
+
+      const titleHeaders = [
+        'ID',
+        'ISBN',
+        'Judul Buku',
+        'Pengarang',
+        'Editor',
+        'Penerbit',
+        'Kota Terbit',
+        'Tahun Terbit',
+        'Edisi',
+        'Bahasa',
+        'Subjek',
+        'DDC',
+        'Kategori',
+        'Lokasi Rak',
+        'Referensi',
+        'Total Eksemplar',
+        'Tersedia',
+        'No. Induk Eksemplar',
+      ];
+      const titleRows = res.titles.map((t) => [
+        t.id,
+        t.isbn || '',
+        t.title || '',
+        t.author || '',
+        t.editor || '',
+        t.publisher || '',
+        t.publish_place || '',
+        t.publish_year || '',
+        t.edition || '',
+        t.language || 'Indonesia',
+        t.subject || '',
+        t.ddc_class || '',
+        t.category_name || t.category_code || '',
+        t.rack_locations || '',
+        t.is_reference_only ? 'Ya' : 'Tidak',
+        Number(t.total_copies ?? 0),
+        Number(t.available_copies ?? 0),
+        t.accession_numbers || '',
+      ]);
+
+      const copyHeaders = [
+        'Nomor Induk',
+        'Barcode',
+        'ISBN',
+        'Judul',
+        'Pengarang',
+        'DDC',
+        'Kategori',
+        'Rak',
+        'Sumber',
+        'Tanggal Terima',
+        'Kondisi',
+        'Status',
+        'Harga',
+        'Catatan',
+      ];
+      const copyRows = res.copies.map((c) => [
+        c.accession_number,
+        c.barcode || '',
+        c.isbn || '',
+        c.title || '',
+        c.author || '',
+        c.ddc_class || '',
+        c.category_name || '',
+        c.rack_code || '',
+        c.source_name || '',
+        c.received_date || '',
+        c.condition,
+        c.status,
+        c.price,
+        c.notes || '',
+      ]);
+
+      if (fmt === 'csv') {
+        if (tab === 'titles') {
+          exportToCsv('katalog-judul-buku-sipus.csv', titleHeaders, titleRows, 'Katalog Judul Buku Lengkap');
+        } else {
+          exportToCsv('katalog-eksemplar-sipus.csv', copyHeaders, copyRows, 'Katalog Eksemplar Lengkap');
+        }
+      } else {
+        const sheets =
+          tab === 'titles'
+            ? [
+                { sheetName: 'Judul Buku', headers: titleHeaders, rows: titleRows },
+                { sheetName: 'Daftar Eksemplar', headers: copyHeaders, rows: copyRows },
+              ]
+            : [
+                { sheetName: 'Daftar Eksemplar', headers: copyHeaders, rows: copyRows },
+                { sheetName: 'Judul Buku', headers: titleHeaders, rows: titleRows },
+              ];
+        exportToXlsxMulti(
+          tab === 'titles' ? 'katalog-judul-buku-sipus.xlsx' : 'katalog-eksemplar-sipus.xlsx',
+          sheets,
+          tab === 'titles' ? 'Katalog Judul Buku Lengkap' : 'Katalog Eksemplar Lengkap'
+        );
+      }
+
+      showToast(
+        `Berhasil mengekspor ${res.titles.length} judul buku dan ${res.copies.length} eksemplar.`,
+        'success'
+      );
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal mengekspor data katalog.', 'error');
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -456,11 +555,12 @@ export function CatalogPage({ user }: { user: AuthUser }) {
           </label>
           <button
             type="button"
+            disabled={exporting}
             onClick={() => handleExport('xlsx')}
-            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap"
+            className="px-3 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
           >
             <Download className="w-3.5 h-3.5" />
-            <span>Ekspor XLSX</span>
+            <span>{exporting ? 'Mengekspor...' : 'Ekspor XLSX'}</span>
           </button>
           <button
             type="button"

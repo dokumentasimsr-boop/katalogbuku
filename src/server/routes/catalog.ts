@@ -357,6 +357,89 @@ export function createCatalogRouter(db: DatabaseSync) {
     res.json({ items, total, page, limit, totalPages: Math.max(1, Math.ceil(total / limit)) });
   });
 
+  // Full catalog export without pagination truncation (all titles + all copies)
+  router.get('/catalog/export', requireAuth, (req, res) => {
+    const q = cleanStr(req.query.q, 150);
+    const categoryId = req.query.category_id ? Number(req.query.category_id) : null;
+    const status = cleanStr(req.query.status, 30);
+
+    const titleWhere: string[] = ['t.archived_at IS NULL'];
+    const titleParams: Array<string | number> = [];
+    if (q) {
+      const like = `%${q}%`;
+      titleWhere.push(
+        '(t.title LIKE ? OR t.author LIKE ? OR t.isbn LIKE ? OR t.subject LIKE ? OR t.ddc_class LIKE ? OR EXISTS (SELECT 1 FROM book_copies bc WHERE bc.title_id = t.id AND bc.accession_number LIKE ?))'
+      );
+      titleParams.push(like, like, like, like, like, like);
+    }
+    if (categoryId) {
+      titleWhere.push('t.category_id = ?');
+      titleParams.push(categoryId);
+    }
+
+    const titles = db
+      .prepare(
+        `WITH copy_agg AS (
+           SELECT
+             bc.title_id,
+             COUNT(*) as total_copies,
+             SUM(CASE WHEN bc.status = 'TERSEDIA' THEN 1 ELSE 0 END) as available_copies,
+             REPLACE(GROUP_CONCAT(DISTINCT CASE WHEN r.id IS NOT NULL THEN r.code || ' · ' || r.name END), ',', ', ') as rack_locations,
+             GROUP_CONCAT(bc.accession_number, ', ') as accession_numbers
+           FROM book_copies bc
+           LEFT JOIN racks r ON r.id = bc.rack_id
+           WHERE bc.archived_at IS NULL AND bc.status != 'DIHAPUS'
+           GROUP BY bc.title_id
+         )
+         SELECT
+           t.*,
+           c.code as category_code,
+           c.name as category_name,
+           COALESCE(ca.total_copies, 0) as total_copies,
+           COALESCE(ca.available_copies, 0) as available_copies,
+           COALESCE(ca.rack_locations, '') as rack_locations,
+           COALESCE(ca.accession_numbers, '') as accession_numbers
+         FROM book_titles t
+         LEFT JOIN categories c ON c.id = t.category_id
+         LEFT JOIN copy_agg ca ON ca.title_id = t.id
+         WHERE ${titleWhere.join(' AND ')}
+         ORDER BY t.id DESC`
+      )
+      .all(...titleParams);
+
+    const copyWhere: string[] = ['bc.archived_at IS NULL', 't.archived_at IS NULL', "bc.status != 'DIHAPUS'"];
+    const copyParams: Array<string | number> = [];
+    if (status) {
+      copyWhere.push('bc.status = ?');
+      copyParams.push(status);
+    }
+    if (categoryId) {
+      copyWhere.push('t.category_id = ?');
+      copyParams.push(categoryId);
+    }
+    if (q) {
+      const like = `%${q}%`;
+      copyWhere.push('(bc.accession_number LIKE ? OR bc.barcode LIKE ? OR t.title LIKE ? OR t.author LIKE ? OR t.isbn LIKE ?)');
+      copyParams.push(like, like, like, like, like);
+    }
+
+    const copies = db
+      .prepare(
+        `SELECT bc.*, t.title, t.author, t.isbn, t.publisher, t.publish_year, t.ddc_class, t.is_reference_only,
+           c.name as category_name, r.code as rack_code, r.name as rack_name, s.name as source_name
+         FROM book_copies bc
+         JOIN book_titles t ON t.id = bc.title_id
+         LEFT JOIN categories c ON c.id = t.category_id
+         LEFT JOIN racks r ON r.id = bc.rack_id
+         LEFT JOIN acquisition_sources s ON s.id = bc.source_id
+         WHERE ${copyWhere.join(' AND ')}
+         ORDER BY bc.id DESC`
+      )
+      .all(...copyParams);
+
+    res.json({ titles, copies });
+  });
+
   // Full catalog dataset for Spine Label & Catalog Card printing (supports checklist & print-all without pagination truncation)
   router.get('/catalog/print-data', requireAuth, (_req, res) => {
     const rawCopies = db

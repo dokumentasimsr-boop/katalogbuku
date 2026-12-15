@@ -1262,6 +1262,67 @@ function parseSheetMoneyInt(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? Math.max(0, Math.trunc(n)) : fallback;
 }
 
+const statusDirtyCheckCache = new WeakMap<
+  DatabaseSync,
+  { lastHash: string; checkedAt: number; dirty: boolean }
+>();
+
+type RawTabCache = {
+  hashes: Record<string, string>;
+  values: Record<string, unknown[][]>;
+};
+const rawTabCacheByDb = new WeakMap<DatabaseSync, RawTabCache>();
+
+function computeRawMatrixSha256(rows: unknown[][] | undefined): string {
+  return crypto.createHash('sha256').update(JSON.stringify(rows || []), 'utf8').digest('hex');
+}
+
+function loadRawTabCache(db: DatabaseSync): RawTabCache {
+  const mem = rawTabCacheByDb.get(db);
+  if (mem) return mem;
+  const raw = getSettingValue(db, 'google_sheets_raw_cache');
+  if (raw) {
+    try {
+      const parsed = JSON.parse(zlib.gunzipSync(Buffer.from(raw, 'base64')).toString('utf8')) as RawTabCache;
+      if (parsed && typeof parsed === 'object' && parsed.hashes && parsed.values) {
+        rawTabCacheByDb.set(db, parsed);
+        return parsed;
+      }
+    } catch {
+      // Ignore corrupt cache
+    }
+  }
+  const empty: RawTabCache = { hashes: {}, values: {} };
+  rawTabCacheByDb.set(db, empty);
+  return empty;
+}
+
+function saveRawTabCache(db: DatabaseSync, cache: RawTabCache) {
+  rawTabCacheByDb.set(db, cache);
+  try {
+    const b64 = zlib.gzipSync(Buffer.from(JSON.stringify(cache))).toString('base64');
+    setSettingValue(db, 'google_sheets_raw_cache', b64, 'sheets-sync');
+  } catch {
+    // Ignore compression errors
+  }
+}
+
+function invalidateRawTabCacheTabs(db: DatabaseSync, tabs: string[]) {
+  if (tabs.length === 0) return;
+  const cache = loadRawTabCache(db);
+  let changed = false;
+  for (const t of tabs) {
+    if (cache.hashes[t] !== undefined || cache.values[t] !== undefined) {
+      delete cache.hashes[t];
+      delete cache.values[t];
+      changed = true;
+    }
+  }
+  if (changed) {
+    saveRawTabCache(db, cache);
+  }
+}
+
 function getSettingValue(db: DatabaseSync, key: string): string {
   const row = db.prepare('SELECT value FROM library_settings WHERE key = ?').get(key) as
     | { value: string }
@@ -1275,6 +1336,14 @@ function setSettingValue(db: DatabaseSync, key: string, value: string, updatedBy
      VALUES (?, ?, datetime('now'), ?)
      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = excluded.updated_by`
   ).run(key, value, updatedBy);
+  if (
+    key === 'google_sheets_dirty' ||
+    key === 'google_sheets_last_hash' ||
+    key === 'google_sheets_last_sync_at' ||
+    key === 'google_sheets_pull_seq'
+  ) {
+    statusDirtyCheckCache.delete(db);
+  }
 }
 
 export function getOrCreateAppsScriptSyncToken(db: DatabaseSync): string {
@@ -1306,7 +1375,7 @@ export function generateAppsScriptCode(syncToken: string, appUrl = ''): string {
 var SIPUS_SYNC_TOKEN = '${safeToken}';
 var SIPUS_APP_URL = '${safeAppUrl}';
 var SIPUS_AUTO_SYNC_DEFAULT = '1';
-var SIPUS_SCHEMA_VERSION = '2026.12-GAS2';
+var SIPUS_SCHEMA_VERSION = '2026.12-GAS3';
 var SIPUS_TAB_NAMES = [
   'Judul_Koleksi',
   'Eksemplar',
@@ -1411,15 +1480,14 @@ function applySipusTabFormatting_(sh, tabName, headers, rowCount, headerChanged,
     headerBg = '#991B1B';
   }
 
-  sh.setFrozenRows(1);
-  var headerRange = sh.getRange(1, 1, 1, maxCols);
-  headerRange
-    .setBackground(headerBg)
-    .setFontColor('#FFFFFF')
-    .setFontWeight('bold')
-    .setVerticalAlignment('middle');
-
   if (headerChanged) {
+    sh.setFrozenRows(1);
+    var headerRange = sh.getRange(1, 1, 1, maxCols);
+    headerRange
+      .setBackground(headerBg)
+      .setFontColor('#FFFFFF')
+      .setFontWeight('bold')
+      .setVerticalAlignment('middle');
     sh.getRange(2, 1, Math.max(sh.getMaxRows() - 1, 1), Math.max(sh.getMaxColumns(), 1)).clearDataValidations();
   }
   for (var col = 0; col < maxCols; col++) {
@@ -1465,18 +1533,65 @@ function withSpreadsheetRetry_(fn) {
   throw lastErr;
 }
 
-function readAllSipusTabs_(tabs) {
+function computeRawMatrixSha256_(rows) {
+  var bytes = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify(rows || []),
+    Utilities.Charset.UTF_8
+  );
+  var hex = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i];
+    if (b < 0) b += 256;
+    var h = b.toString(16);
+    hex += h.length === 1 ? '0' + h : h;
+  }
+  return hex;
+}
+
+function trimTrailingEmptyRows_(rows) {
+  if (!rows || !rows.length) return [];
+  var end = rows.length;
+  while (end > 0) {
+    var r = rows[end - 1];
+    var hasVal = false;
+    for (var c = 0; c < r.length; c++) {
+      if (String(r[c] === null || r[c] === undefined ? '' : r[c]).trim() !== '') {
+        hasVal = true;
+        break;
+      }
+    }
+    if (hasVal) break;
+    end--;
+  }
+  return end === rows.length ? rows : rows.slice(0, end);
+}
+
+function readAllSipusTabs_(tabs, knownRawHashes) {
   return withSpreadsheetRetry_(function() {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var sheetList = tabs && tabs.length ? tabs : ss.getSheets().map(function(s) { return s.getName(); });
+    var allSheets = ss.getSheets();
+    var sheetsByLower = {};
+    for (var sIdx = 0; sIdx < allSheets.length; sIdx++) {
+      sheetsByLower[allSheets[sIdx].getName().toLowerCase()] = allSheets[sIdx];
+    }
+    var sheetList = tabs && tabs.length ? tabs : allSheets.map(function(s) { return s.getName(); });
+    var hasKnown = knownRawHashes && typeof knownRawHashes === 'object';
     var valueRanges = sheetList.map(function(name) {
-      var sh = ss.getSheetByName(name);
+      var sh = sheetsByLower[String(name).toLowerCase()];
       if (!sh) return { range: name + '!A:ZZ', values: [] };
-      var lastRow = sh.getLastRow();
-      var lastCol = sh.getLastColumn();
-      if (lastRow < 1 || lastCol < 1) return { range: name + '!A:ZZ', values: [] };
-      // Menggunakan getDisplayValues() menjaga tanggal yyyy-MM-dd, jam HH:mm, serta angka nol di depan tidak rusak
-      var clean = sh.getRange(1, 1, lastRow, lastCol).getDisplayValues();
+      // getDataRange().getDisplayValues() membaca isi tab dalam 1 panggilan API (jauh lebih cepat)
+      var clean = trimTrailingEmptyRows_(sh.getDataRange().getDisplayValues());
+      if (clean.length === 1 && clean[0].length === 1 && clean[0][0] === '') {
+        clean = [];
+      }
+      if (hasKnown) {
+        var rawHash = computeRawMatrixSha256_(clean);
+        if (knownRawHashes[name] && knownRawHashes[name] === rawHash) {
+          return { range: name + '!A:ZZ', unchanged: true, rawHash: rawHash };
+        }
+        return { range: name + '!A:ZZ', values: clean, rawHash: rawHash };
+      }
       return { range: name + '!A:ZZ', values: clean };
     });
     var triggerCheck = ensureSipusAutoTriggers_(false);
@@ -1496,13 +1611,30 @@ function readAllSipusTabs_(tabs) {
 function writeSipusPayloadToSheet_(payload) {
   return withSpreadsheetRetry_(function() {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var allSheets = ss.getSheets();
+    var sheetsByName = {};
+    for (var sIdx = 0; sIdx < allSheets.length; sIdx++) {
+      sheetsByName[allSheets[sIdx].getName()] = allSheets[sIdx];
+    }
     var cache = CacheService.getScriptCache();
     var props = PropertiesService.getScriptProperties();
+    var allProps = props.getProperties();
+    var propUpdates = {};
+    var hasPropUpdates = false;
     cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
-    props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
+    propUpdates['SIPUS_LAST_INTERNAL_WRITE_MS'] = String(Date.now());
+    hasPropUpdates = true;
+    if (payload.enableAutoSyncOnChange === true) {
+      propUpdates['SIPUS_AUTO_SYNC_ON_CHANGE'] = '1';
+    }
     try {
       if (payload.appUrl) {
-        saveSipusAppUrl_(payload.appUrl);
+        var cleanedUrl = String(payload.appUrl || '').trim().replace(/\\/+$/, '');
+        if (cleanedUrl && /^https?:\\/\\//i.test(cleanedUrl) && !isLoopbackAppUrl_(cleanedUrl)) {
+          if (allProps['SIPUS_APP_URL'] !== cleanedUrl) {
+            propUpdates['SIPUS_APP_URL'] = cleanedUrl;
+          }
+        }
       }
       var data = payload.data || {};
       var tabNames = Object.keys(data);
@@ -1510,10 +1642,11 @@ function writeSipusPayloadToSheet_(payload) {
       for (var i = 0; i < tabNames.length; i++) {
         var name = tabNames[i];
         var rows = data[name] || [];
-        var sh = ss.getSheetByName(name);
+        var sh = sheetsByName[name];
         var isNewSheet = false;
         if (!sh) {
           sh = ss.insertSheet(name);
+          sheetsByName[name] = sh;
           isNewSheet = true;
         }
 
@@ -1526,8 +1659,8 @@ function writeSipusPayloadToSheet_(payload) {
         var headers = rows[0].map(function(h) { return String(h === null || h === undefined ? '' : h); });
         var headerKey = 'SIPUS_HDR_' + name;
         var vrowsKey = 'SIPUS_VROWS_' + name;
-        var prevHeaderStr = props.getProperty(headerKey) || '';
-        var prevValidatedRows = Number(props.getProperty(vrowsKey) || '0') || 0;
+        var prevHeaderStr = allProps[headerKey] || '';
+        var prevValidatedRows = Number(allProps[vrowsKey] || '0') || 0;
         var curHeaderStr = headers.join('|');
         var headerChanged = isNewSheet || prevHeaderStr !== curHeaderStr;
 
@@ -1540,10 +1673,9 @@ function writeSipusPayloadToSheet_(payload) {
           return out;
         });
 
-        var prevLastRow = sh.getLastRow();
-        var prevLastCol = sh.getLastColumn();
+        var prevLastRow = isNewSheet ? 0 : sh.getLastRow();
+        var prevLastCol = isNewSheet ? 0 : sh.getLastColumn();
 
-        // Bersihkan sisa baris/kolom lama jika data menyusut atau skema kolom berubah
         if (prevLastRow > formatted.length) {
           sh.getRange(formatted.length + 1, 1, prevLastRow - formatted.length, Math.max(prevLastCol, maxCols)).clearContent();
         }
@@ -1552,7 +1684,11 @@ function writeSipusPayloadToSheet_(payload) {
         }
 
         var rng = sh.getRange(1, 1, formatted.length, maxCols);
-        rng.setNumberFormat('@');
+        if (isNewSheet || headerChanged) {
+          rng.setNumberFormat('@');
+        } else if (formatted.length > prevLastRow) {
+          sh.getRange(prevLastRow + 1, 1, formatted.length - prevLastRow, maxCols).setNumberFormat('@');
+        }
         rng.setValues(formatted);
 
         var newValidatedRows = applySipusTabFormatting_(
@@ -1564,14 +1700,28 @@ function writeSipusPayloadToSheet_(payload) {
           prevValidatedRows
         );
         if (headerChanged) {
-          props.setProperty(headerKey, curHeaderStr);
+          propUpdates[headerKey] = curHeaderStr;
+          hasPropUpdates = true;
         }
         if (newValidatedRows !== prevValidatedRows) {
-          props.setProperty(vrowsKey, String(newValidatedRows));
+          propUpdates[vrowsKey] = String(newValidatedRows);
+          hasPropUpdates = true;
         }
       }
 
       SpreadsheetApp.flush();
+      var newRawHashes = {};
+      for (var k = 0; k < tabNames.length; k++) {
+        var tName = tabNames[k];
+        var tSheet = sheetsByName[tName];
+        if (tSheet) {
+          var tClean = trimTrailingEmptyRows_(tSheet.getDataRange().getDisplayValues());
+          if (tClean.length === 1 && tClean[0].length === 1 && tClean[0][0] === '') {
+            tClean = [];
+          }
+          newRawHashes[tName] = computeRawMatrixSha256_(tClean);
+        }
+      }
       var triggerCheck = ensureSipusAutoTriggers_(false);
       return {
         ok: true,
@@ -1579,15 +1729,47 @@ function writeSipusPayloadToSheet_(payload) {
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
         title: ss.getName(),
-        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        autoSyncOnChange: payload.enableAutoSyncOnChange === true ? true : isAutoSyncOnChangeEnabled_(),
         triggersInstalled: triggerCheck.installed,
+        newRawHashes: newRawHashes,
         syncedAt: new Date().toISOString()
       };
     } finally {
-      props.setProperty('SIPUS_LAST_INTERNAL_WRITE_MS', String(Date.now()));
+      propUpdates['SIPUS_LAST_INTERNAL_WRITE_MS'] = String(Date.now());
+      if (hasPropUpdates) {
+        props.setProperties(propUpdates, false);
+      }
       cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
     }
   });
+}
+
+function smartPushSipusPayload_(payload) {
+  var check = readAllSipusTabs_(payload.tabs || SIPUS_TAB_NAMES, payload.knownRawHashes || {});
+  var ranges = check.valueRanges || [];
+  var allUnchanged = ranges.length > 0;
+  for (var i = 0; i < ranges.length; i++) {
+    if (ranges[i].unchanged !== true) {
+      allUnchanged = false;
+      break;
+    }
+  }
+  if (!allUnchanged) {
+    return {
+      ok: true,
+      mode: 'conflict_pull',
+      schemaVersion: SIPUS_SCHEMA_VERSION,
+      spreadsheetId: check.spreadsheetId,
+      spreadsheetUrl: check.spreadsheetUrl,
+      title: check.title,
+      autoSyncOnChange: check.autoSyncOnChange,
+      triggersInstalled: check.triggersInstalled,
+      valueRanges: ranges
+    };
+  }
+  var writeRes = writeSipusPayloadToSheet_(payload);
+  writeRes.mode = 'pushed';
+  return writeRes;
 }
 
 function doGet(e) {
@@ -1610,7 +1792,7 @@ function doGet(e) {
       });
     }
     var tabs = String(p.tabs || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-    return jsonOut_(readAllSipusTabs_(tabs));
+    return jsonOut_(readAllSipusTabs_(tabs, null));
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
   }
@@ -1618,7 +1800,7 @@ function doGet(e) {
 
 function doPost(e) {
   var lock = LockService.getScriptLock();
-  lock.waitLock(25000);
+  lock.waitLock(12000);
   try {
     var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     checkSipusAuth_(payload.token || '');
@@ -1633,6 +1815,7 @@ function doPost(e) {
         : ensureSipusAutoTriggers_(false);
       return jsonOut_({
         ok: true,
+        schemaVersion: SIPUS_SCHEMA_VERSION,
         autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
         triggersInstalled: trigSet.installed
       });
@@ -1641,13 +1824,17 @@ function doPost(e) {
       var trigInstall = ensureSipusAutoTriggers_(true);
       return jsonOut_({
         ok: true,
+        schemaVersion: SIPUS_SCHEMA_VERSION,
         autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
         triggersInstalled: trigInstall.installed,
         triggerError: trigInstall.error || ''
       });
     }
     if (payload.action === 'pull') {
-      return jsonOut_(readAllSipusTabs_(payload.tabs || []));
+      return jsonOut_(readAllSipusTabs_(payload.tabs || [], payload.knownRawHashes || null));
+    }
+    if (payload.action === 'smart_push') {
+      return jsonOut_(smartPushSipusPayload_(payload));
     }
     if (payload.action === 'ping') {
       var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1905,9 +2092,14 @@ function testSipusConnection() {
 
 function ensureSipusAutoTriggers_(forceRecreate) {
   try {
+    var scriptCache = CacheService.getScriptCache();
+    if (!forceRecreate && scriptCache.get('SIPUS_TRIG_OK') === '1') {
+      return { installed: true, error: '' };
+    }
     var props = PropertiesService.getScriptProperties();
     var verifiedMs = Number(props.getProperty('SIPUS_TRIGGERS_VERIFIED_MS') || '0') || 0;
     if (!forceRecreate && props.getProperty('SIPUS_TRIGGERS_INSTALLED') === '1' && verifiedMs > 0 && (Date.now() - verifiedMs) < 1800000) {
+      scriptCache.put('SIPUS_TRIG_OK', '1', 1800);
       return { installed: true, error: '' };
     }
     var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1938,8 +2130,11 @@ function ensureSipusAutoTriggers_(forceRecreate) {
     if (forceRecreate || !hasTime) {
       ScriptApp.newTrigger('sipusScheduledSync').timeBased().everyMinutes(1).create();
     }
-    props.setProperty('SIPUS_TRIGGERS_INSTALLED', '1');
-    props.setProperty('SIPUS_TRIGGERS_VERIFIED_MS', String(Date.now()));
+    props.setProperties({
+      SIPUS_TRIGGERS_INSTALLED: '1',
+      SIPUS_TRIGGERS_VERIFIED_MS: String(Date.now())
+    }, false);
+    scriptCache.put('SIPUS_TRIG_OK', '1', 1800);
     return { installed: true, error: '' };
   } catch (err) {
     return {
@@ -2233,7 +2428,7 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
   const lastSyncAt = getSettingValue(db, 'google_sheets_last_sync_at');
   const lastError = getSettingValue(db, 'google_sheets_last_error');
   const pullSeq = Number(getSettingValue(db, 'google_sheets_pull_seq') || 0);
-  const dirty = connected && hasPendingLocalChanges(db);
+  const dirty = connected && getCachedPendingLocalChangesForStatus(db);
   const triggersInstalled =
     mode === 'apps_script' ? getSettingValue(db, 'google_apps_script_triggers_ok') === '1' : false;
 
@@ -2260,11 +2455,27 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
   };
 }
 
+function getCachedPendingLocalChangesForStatus(db: DatabaseSync): boolean {
+  if (getSettingValue(db, 'google_sheets_dirty') === '1') return true;
+  const lastHash = getSettingValue(db, 'google_sheets_last_hash');
+  if (!lastHash) return false;
+  const cached = statusDirtyCheckCache.get(db);
+  const now = Date.now();
+  if (cached && cached.lastHash === lastHash && now - cached.checkedAt < 15_000) {
+    return cached.dirty;
+  }
+  const currentHash = computeSnapshotHash(buildExportPayloads(db));
+  const dirty = currentHash !== lastHash;
+  statusDirtyCheckCache.set(db, { lastHash, checkedAt: now, dirty });
+  return dirty;
+}
+
 export function hasPendingLocalChanges(db: DatabaseSync): boolean {
   if (getSettingValue(db, 'google_sheets_dirty') === '1') return true;
   const lastHash = getSettingValue(db, 'google_sheets_last_hash');
   if (!lastHash) return false;
   const currentHash = computeSnapshotHash(buildExportPayloads(db));
+  statusDirtyCheckCache.set(db, { lastHash, checkedAt: Date.now(), dirty: currentHash !== lastHash });
   return currentHash !== lastHash;
 }
 
@@ -2349,63 +2560,118 @@ function getNonLoopbackPublicAppUrl(db: DatabaseSync): string {
   return '';
 }
 
+type PushTargetOptions = {
+  prebuiltPayloads?: SnapshotPayloads;
+  currentSheetValueRanges?: Array<{ range?: string; values?: unknown[][] }>;
+  forceFull?: boolean;
+  enableAutoSyncOnChange?: boolean;
+};
+
 async function pushTargetUnlocked(
   db: DatabaseSync,
-  target: SyncTarget
-): Promise<{ syncedAt: string; rowCounts: Record<string, number> }> {
-  const payloads = buildExportPayloads(db);
+  target: SyncTarget,
+  options?: PushTargetOptions
+): Promise<{
+  syncedAt: string;
+  rowCounts: Record<string, number>;
+  pushedTabs: SipusTabName[];
+  inlineEnabledAutoSync?: boolean;
+}> {
+  const payloads = options?.prebuiltPayloads ?? buildExportPayloads(db);
+
+  let tabsToPush: SipusTabName[] = [...SIPUS_SHEET_TABS];
+  let missingTabInSheet = false;
+  if (
+    !options?.forceFull &&
+    Array.isArray(options?.currentSheetValueRanges) &&
+    options.currentSheetValueRanges.length > 0
+  ) {
+    const sheetLookup = new Map<string, unknown[][]>();
+    for (const vr of options.currentSheetValueRanges) {
+      const tabKey = String(vr.range || '').split('!')[0].replace(/^'|'$/g, '').trim();
+      if (tabKey) {
+        sheetLookup.set(tabKey.toLowerCase(), vr.values || []);
+      }
+    }
+    if (sheetLookup.size > 0) {
+      const changedTabs: SipusTabName[] = [];
+      for (const tab of SIPUS_SHEET_TABS) {
+        const sheetRows = sheetLookup.get(tab.toLowerCase());
+        if (sheetRows === undefined) {
+          missingTabInSheet = true;
+          changedTabs.push(tab);
+          continue;
+        }
+        if (
+          JSON.stringify(normalizeSheetMatrix(sheetRows)) !==
+          JSON.stringify(normalizeSheetMatrix(payloads[tab]))
+        ) {
+          changedTabs.push(tab);
+        }
+      }
+      tabsToPush = changedTabs;
+    }
+  }
+
+  let inlineEnabledAutoSync = false;
 
   try {
-    if (target.mode === 'apps_script') {
-      const appUrl = getNonLoopbackPublicAppUrl(db);
-      const res = await appsScriptFetch(target.url, {
-        action: 'push',
-        schemaVersion: '2026.12',
-        token: target.token,
-        ...(appUrl ? { appUrl } : {}),
-        data: payloads,
-      });
-      if (res.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(res.spreadsheetId), 'sheets-sync');
-      if (res.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(res.spreadsheetUrl), 'sheets-sync');
-      if (res.title) setSettingValue(db, 'google_spreadsheet_title', String(res.title), 'sheets-sync');
-      if (typeof res.triggersInstalled === 'boolean') {
-        setSettingValue(db, 'google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0', 'sheets-sync');
-      }
-    } else {
-      const lastVerified = verifiedTabsCache.get(target.spreadsheetId) || 0;
-      if (Date.now() - lastVerified > 10 * 60_000) {
-        await ensureSipusTabs(target.accessToken, target.spreadsheetId);
-        verifiedTabsCache.set(target.spreadsheetId, Date.now());
-      }
-
-      await sheetsFetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchClear`,
-        target.accessToken,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            ranges: SIPUS_SHEET_TABS.map((t) => `${t}!A:Z`),
-          }),
+    if (tabsToPush.length > 0) {
+      if (target.mode === 'apps_script') {
+        const appUrl = getNonLoopbackPublicAppUrl(db);
+        const partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
+        for (const tab of tabsToPush) {
+          partialData[tab] = payloads[tab];
         }
-      );
-
-      const data = SIPUS_SHEET_TABS.map((tab) => ({
-        range: `${tab}!A1`,
-        majorDimension: 'ROWS',
-        values: payloads[tab],
-      }));
-
-      await sheetsFetch(
-        `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchUpdate`,
-        target.accessToken,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            valueInputOption: 'RAW',
-            data,
-          }),
+        const res = await appsScriptFetch(target.url, {
+          action: 'push',
+          schemaVersion: '2026.12',
+          token: target.token,
+          ...(appUrl ? { appUrl } : {}),
+          ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
+          data: partialData,
+        });
+        applyAppsScriptMetadata(db, res);
+        if (options?.enableAutoSyncOnChange && res.autoSyncOnChange === true) {
+          inlineEnabledAutoSync = true;
         }
-      );
+        updateRawTabCacheAfterPush(db, tabsToPush, partialData, res.newRawHashes);
+      } else {
+        const lastVerified = verifiedTabsCache.get(target.spreadsheetId) || 0;
+        if (missingTabInSheet || Date.now() - lastVerified > 10 * 60_000) {
+          await ensureSipusTabs(target.accessToken, target.spreadsheetId);
+          verifiedTabsCache.set(target.spreadsheetId, Date.now());
+        }
+
+        await sheetsFetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchClear`,
+          target.accessToken,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ranges: tabsToPush.map((t) => `${t}!A:Z`),
+            }),
+          }
+        );
+
+        const data = tabsToPush.map((tab) => ({
+          range: `${tab}!A1`,
+          majorDimension: 'ROWS',
+          values: payloads[tab],
+        }));
+
+        await sheetsFetch(
+          `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchUpdate`,
+          target.accessToken,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              valueInputOption: 'RAW',
+              data,
+            }),
+          }
+        );
+      }
     }
   } catch (err) {
     if (target.mode !== 'apps_script') {
@@ -2431,7 +2697,7 @@ async function pushTargetUnlocked(
   for (const t of SIPUS_SHEET_TABS) {
     rowCounts[t] = Math.max(0, payloads[t].length - 1);
   }
-  return { syncedAt, rowCounts };
+  return { syncedAt, rowCounts, pushedTabs: tabsToPush, inlineEnabledAutoSync };
 }
 
 export function pushDatabaseToSheets(
@@ -2440,12 +2706,16 @@ export function pushDatabaseToSheets(
   spreadsheetId: string
 ): Promise<{ syncedAt: string; rowCounts: Record<string, number> }> {
   return runWithSheetLock(spreadsheetId, () =>
-    pushTargetUnlocked(db, {
-      mode: 'oauth',
-      accessToken,
-      spreadsheetId,
-      lockKey: spreadsheetId,
-    })
+    pushTargetUnlocked(
+      db,
+      {
+        mode: 'oauth',
+        accessToken,
+        spreadsheetId,
+        lockKey: spreadsheetId,
+      },
+      { forceFull: true }
+    )
   );
 }
 
@@ -2457,7 +2727,7 @@ export async function pushDatabaseToSheetsAuto(
   if (!target) {
     throw new Error('Sinkronisasi Spreadsheet belum terkonfigurasi atau sesi Google belum aktif.');
   }
-  return runWithSheetLock(target.lockKey, () => pushTargetUnlocked(db, target));
+  return runWithSheetLock(target.lockKey, () => pushTargetUnlocked(db, target, { forceFull: true }));
 }
 
 function mapRowsToObjects(values: unknown[][] | undefined, expectedHeaders: string[]): Array<Record<string, string>> {
@@ -2479,21 +2749,124 @@ function mapRowsToObjects(values: unknown[][] | undefined, expectedHeaders: stri
   return out;
 }
 
-async function fetchSheetBatchValues(db: DatabaseSync, target: SyncTarget): Promise<any> {
+const LATEST_APPS_SCRIPT_SCHEMA_VERSION = '2026.12-GAS3';
+
+const CANONICAL_TAB_BY_LOWER = new Map<string, SipusTabName>(
+  SIPUS_SHEET_TABS.map((t) => [t.toLowerCase(), t])
+);
+
+function applyAppsScriptMetadata(db: DatabaseSync, res: Record<string, any>) {
+  if (res.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(res.spreadsheetId), 'sheets-sync');
+  if (res.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(res.spreadsheetUrl), 'sheets-sync');
+  if (res.title) setSettingValue(db, 'google_spreadsheet_title', String(res.title), 'sheets-sync');
+  if (typeof res.triggersInstalled === 'boolean') {
+    setSettingValue(db, 'google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0', 'sheets-sync');
+  }
+  if (res.schemaVersion) {
+    setSettingValue(db, 'google_apps_script_schema_version', String(res.schemaVersion), 'sheets-sync');
+  }
+}
+
+function updateRawTabCacheAfterPush(
+  db: DatabaseSync,
+  tabsToPush: SipusTabName[],
+  partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>>,
+  newRawHashes: unknown
+) {
+  if (newRawHashes && typeof newRawHashes === 'object') {
+    const hashMap = newRawHashes as Record<string, unknown>;
+    const rawCache = loadRawTabCache(db);
+    const toInvalidate: SipusTabName[] = [];
+    for (const tab of tabsToPush) {
+      const nextHash = hashMap[tab];
+      if (typeof nextHash === 'string' && nextHash) {
+        rawCache.hashes[tab] = nextHash;
+        rawCache.values[tab] = (partialData[tab] || []).map((row) =>
+          row.map((cell) => (cell === null || cell === undefined ? '' : String(cell)))
+        );
+      } else {
+        toInvalidate.push(tab);
+      }
+    }
+    saveRawTabCache(db, rawCache);
+    if (toInvalidate.length > 0) {
+      invalidateRawTabCacheTabs(db, toInvalidate);
+    }
+  } else {
+    invalidateRawTabCacheTabs(db, tabsToPush);
+  }
+}
+
+function hydrateAppsScriptValueRanges(
+  db: DatabaseSync,
+  batchRes: any,
+  activeCache: RawTabCache
+): { missingCachedEntry: boolean } {
+  const vrs = Array.isArray(batchRes?.valueRanges) ? (batchRes.valueRanges as Array<any>) : [];
+  let cacheUpdated = false;
+  let missingCachedEntry = false;
+
+  for (const vr of vrs) {
+    const tabKey = String(vr?.range || '').split('!')[0].replace(/^'|'$/g, '').trim();
+    const canonTab = tabKey ? CANONICAL_TAB_BY_LOWER.get(tabKey.toLowerCase()) : undefined;
+    if (!canonTab) continue;
+    if (vr.unchanged === true) {
+      if (Array.isArray(activeCache.values[canonTab])) {
+        vr.values = activeCache.values[canonTab];
+        if (vr.rawHash && activeCache.hashes[canonTab] !== String(vr.rawHash)) {
+          activeCache.hashes[canonTab] = String(vr.rawHash);
+          cacheUpdated = true;
+        }
+      } else {
+        missingCachedEntry = true;
+      }
+    } else if (Array.isArray(vr.values)) {
+      const nextHash = String(vr.rawHash || computeRawMatrixSha256(vr.values));
+      if (activeCache.hashes[canonTab] !== nextHash) {
+        activeCache.hashes[canonTab] = nextHash;
+        activeCache.values[canonTab] = vr.values;
+        cacheUpdated = true;
+      }
+    }
+  }
+
+  if (cacheUpdated && !missingCachedEntry) {
+    saveRawTabCache(db, activeCache);
+  }
+  return { missingCachedEntry };
+}
+
+async function fetchSheetBatchValues(
+  db: DatabaseSync,
+  target: SyncTarget,
+  options?: { bypassRawCache?: boolean }
+): Promise<any> {
   let batchRes: any;
   if (target.mode === 'apps_script') {
     const appUrl = getNonLoopbackPublicAppUrl(db);
+    const rawCache = !options?.bypassRawCache ? loadRawTabCache(db) : null;
+    const knownRawHashes: Record<string, string> = {};
+    if (rawCache) {
+      for (const tab of SIPUS_SHEET_TABS) {
+        if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
+          knownRawHashes[tab] = rawCache.hashes[tab];
+        }
+      }
+    }
     batchRes = await appsScriptFetch(target.url, {
       action: 'pull',
       token: target.token,
       ...(appUrl ? { appUrl } : {}),
       tabs: [...SIPUS_SHEET_TABS],
+      ...(Object.keys(knownRawHashes).length > 0 ? { knownRawHashes } : {}),
     });
-    if (batchRes.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(batchRes.spreadsheetId), 'sheets-sync');
-    if (batchRes.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(batchRes.spreadsheetUrl), 'sheets-sync');
-    if (batchRes.title) setSettingValue(db, 'google_spreadsheet_title', String(batchRes.title), 'sheets-sync');
-    if (typeof batchRes.triggersInstalled === 'boolean') {
-      setSettingValue(db, 'google_apps_script_triggers_ok', batchRes.triggersInstalled ? '1' : '0', 'sheets-sync');
+    applyAppsScriptMetadata(db, batchRes);
+
+    const activeCache = rawCache ?? loadRawTabCache(db);
+    const { missingCachedEntry } = hydrateAppsScriptValueRanges(db, batchRes, activeCache);
+
+    if (missingCachedEntry && !options?.bypassRawCache) {
+      return fetchSheetBatchValues(db, target, { bypassRawCache: true });
     }
   } else {
     const rangesParam = SIPUS_SHEET_TABS.map((t) => `ranges=${encodeURIComponent(`${t}!A:Z`)}`).join('&');
@@ -2890,7 +3263,11 @@ async function pullTargetUnlocked(
       classByNorm.set(cl.name.toLowerCase().replace(/[\s-]+/g, ''), cl.id);
     }
 
-    // 2. Pengaturan_Profil
+    // 2. Pengaturan_Profil (preloaded settingValueMap avoids per-key SQLite lookups)
+    const settingValueMap = new Map<string, string>();
+    for (const s of db.prepare('SELECT key, value FROM library_settings').all() as Array<{ key: string; value: string }>) {
+      settingValueMap.set(s.key, s.value);
+    }
     const baseProfileBalRow = options?.baseSnapshot?.Pengaturan_Profil?.find(
       (r) => String(r[0] ?? '').trim() === 'finance_opening_balance'
     );
@@ -2900,12 +3277,11 @@ async function pullTargetUnlocked(
       if (!EDITABLE_SETTING_KEYS.has(key)) continue;
       if (key === 'stock_opname_deleted_codes') {
         const rawVal = cleanStr(row.value, 20000);
-        const cur = db.prepare('SELECT value FROM library_settings WHERE key = ?').get(key) as
-          | { value: string }
-          | undefined;
-        const mergedVal = mergeDeletedOpnameCodesRaw(cur?.value, rawVal);
-        if (!cur || cur.value !== mergedVal) {
+        const curVal = settingValueMap.get(key);
+        const mergedVal = mergeDeletedOpnameCodesRaw(curVal, rawVal);
+        if (curVal === undefined || curVal !== mergedVal) {
           setSettingValue(db, key, mergedVal, `${actorUsername} (Sheets)`);
+          settingValueMap.set(key, mergedVal);
           updatedCount++;
         }
         if (mergedVal !== rawVal) {
@@ -2918,16 +3294,23 @@ async function pullTargetUnlocked(
       if (key === 'finance_opening_balance' || key === 'denda_per_hari') {
         val = String(parseSheetMoneyInt(row.value, 0));
       }
-      const cur = db.prepare('SELECT value FROM library_settings WHERE key = ?').get(key) as { value: string } | undefined;
+      const curVal = settingValueMap.get(key);
       if (key === 'finance_opening_balance') {
-        if (baseProfileBalVal !== null ? val !== baseProfileBalVal : !cur || cur.value !== val) {
+        if (baseProfileBalVal !== null ? val !== baseProfileBalVal : curVal === undefined || curVal !== val) {
           sheetEditedOpeningBalanceInProfile = true;
         }
       }
-      if (!cur || cur.value !== val) {
+      if (curVal === undefined || curVal !== val) {
         setSettingValue(db, key, val, `${actorUsername} (Sheets)`);
+        settingValueMap.set(key, val);
         updatedCount++;
       }
+    }
+
+    // Preload lookup maps for Judul_Koleksi, Eksemplar, Anggota, and Sirkulasi (avoids N+1 queries)
+    const titleByIdMap = new Map<number, Record<string, any>>();
+    for (const bt of db.prepare('SELECT * FROM book_titles').all() as Array<Record<string, any>>) {
+      titleByIdMap.set(Number(bt.id), bt);
     }
 
     // 3. Judul_Koleksi
@@ -2956,7 +3339,7 @@ async function pullTargetUnlocked(
       const description = cleanStr(row.description, 2000);
 
       if (Number.isInteger(idNum) && idNum > 0) {
-        const cur = db.prepare('SELECT * FROM book_titles WHERE id = ?').get(idNum) as Record<string, any> | undefined;
+        const cur = titleByIdMap.get(idNum);
         if (cur) {
           const changed =
             cur.archived_at !== null ||
@@ -3025,11 +3408,24 @@ async function pullTargetUnlocked(
         isRef,
         description
       );
-      presentTitleIds.add(Number(titleIns.lastInsertRowid));
+      const newTitleId = Number(titleIns.lastInsertRowid);
+      presentTitleIds.add(newTitleId);
+      titleByIdMap.set(newTitleId, { id: newTitleId, title, archived_at: null });
       insertedCount++;
     }
 
     // 4. Eksemplar
+    const copyByIdMap = new Map<number, Record<string, any>>();
+    const copyByAccMap = new Map<string, Record<string, any>>();
+    for (const bc of db.prepare('SELECT * FROM book_copies').all() as Array<Record<string, any>>) {
+      copyByIdMap.set(Number(bc.id), bc);
+      if (bc.accession_number) copyByAccMap.set(String(bc.accession_number), bc);
+    }
+    const activeLoanCopyIds = new Set<number>();
+    for (const al of db.prepare("SELECT DISTINCT copy_id FROM loans WHERE status IN ('DIPINJAM','TERLAMBAT')").all() as Array<{ copy_id: number }>) {
+      activeLoanCopyIds.add(Number(al.copy_id));
+    }
+
     const activeSheetLoanAccessions = new Set<string>();
     for (const lRow of sheetMap.Sirkulasi || []) {
       const lAcc = cleanStr(lRow.accession_number, 60);
@@ -3055,8 +3451,7 @@ async function pullTargetUnlocked(
         presentCopyIds.add(idNum);
         if (locallyEdited.Eksemplar.has(String(idNum))) continue;
       }
-      const titleExists = db.prepare('SELECT id FROM book_titles WHERE id = ?').get(titleId);
-      if (!titleExists) continue;
+      if (!titleByIdMap.has(titleId)) continue;
 
       const rackKey = cleanStr(row.rack_code, 80);
       const rackId = rackKey ? rackByCode.get(rackKey.toUpperCase()) ?? rackByName.get(rackKey.toLowerCase()) ?? null : null;
@@ -3084,18 +3479,14 @@ async function pullTargetUnlocked(
       const receivedDate = normalizeSheetDate(row.received_date, new Date().toISOString().slice(0, 10));
 
       const existing =
-        (Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM book_copies WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined) ||
-        (db.prepare('SELECT * FROM book_copies WHERE accession_number = ?').get(acc) as Record<string, any> | undefined);
+        (Number.isInteger(idNum) && idNum > 0 ? copyByIdMap.get(idNum) : undefined) ||
+        copyByAccMap.get(acc);
 
       if (existing) {
         if (locallyDeleted.Eksemplar.has(String(existing.id))) continue;
         presentCopyIds.add(Number(existing.id));
         if (locallyEdited.Eksemplar.has(String(existing.id))) continue;
-        const hasActiveDbLoan = Boolean(
-          db.prepare("SELECT id FROM loans WHERE copy_id = ? AND status IN ('DIPINJAM','TERLAMBAT') LIMIT 1").get(existing.id)
-        );
+        const hasActiveDbLoan = activeLoanCopyIds.has(Number(existing.id));
         const safeSheetStatus =
           rawSheetStatus === 'DIPINJAM' && !hasActiveDbLoan && !activeSheetLoanAccessions.has(acc)
             ? 'TERSEDIA'
@@ -3126,12 +3517,36 @@ async function pullTargetUnlocked(
           `INSERT INTO book_copies (title_id, accession_number, barcode, rack_id, source_id, received_date, price, condition, status, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(titleId, acc, barcode, rackId, sourceId, receivedDate, price, condition, insertStatus, notes);
-        presentCopyIds.add(Number(copyIns.lastInsertRowid));
+        const newCopyId = Number(copyIns.lastInsertRowid);
+        presentCopyIds.add(newCopyId);
+        const newCopyRec = {
+          id: newCopyId,
+          title_id: titleId,
+          accession_number: acc,
+          barcode,
+          rack_id: rackId,
+          source_id: sourceId,
+          received_date: receivedDate,
+          price,
+          condition,
+          status: insertStatus,
+          notes,
+          archived_at: null,
+        };
+        copyByIdMap.set(newCopyId, newCopyRec);
+        copyByAccMap.set(acc, newCopyRec);
         insertedCount++;
       }
     }
 
     // 5. Anggota
+    const memberByIdMap = new Map<number, Record<string, any>>();
+    const memberByNoMap = new Map<string, Record<string, any>>();
+    for (const m of db.prepare('SELECT * FROM members').all() as Array<Record<string, any>>) {
+      memberByIdMap.set(Number(m.id), m);
+      if (m.member_number) memberByNoMap.set(String(m.member_number), m);
+    }
+
     const anggotaHeaderRow = (rangeLookup.get('anggota')?.[0] || []).map((h) =>
       String(h ?? '').trim().toLowerCase()
     );
@@ -3169,10 +3584,8 @@ async function pullTargetUnlocked(
       const notes = cleanStr(row.notes, 300);
 
       const existing =
-        (Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM members WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined) ||
-        (db.prepare('SELECT * FROM members WHERE member_number = ?').get(memNo) as Record<string, any> | undefined);
+        (Number.isInteger(idNum) && idNum > 0 ? memberByIdMap.get(idNum) : undefined) ||
+        memberByNoMap.get(memNo);
 
       if (existing) {
         if (locallyDeleted.Anggota.has(String(existing.id))) continue;
@@ -3202,19 +3615,42 @@ async function pullTargetUnlocked(
           `INSERT INTO members (member_number, full_name, gender, student_emp_id, member_type_id, class_id, entry_year, status, registered_at, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(memNo, fullName, parsedGender, studentEmpId, mtId, clsId, entryYear, status, registeredAt, notes);
-        presentMemberIds.add(Number(memIns.lastInsertRowid));
+        const newMemberId = Number(memIns.lastInsertRowid);
+        presentMemberIds.add(newMemberId);
+        const newMemberRec = {
+          id: newMemberId,
+          member_number: memNo,
+          full_name: fullName,
+          gender: parsedGender,
+          student_emp_id: studentEmpId,
+          member_type_id: mtId,
+          class_id: clsId,
+          entry_year: entryYear,
+          status,
+          registered_at: registeredAt,
+          notes,
+          archived_at: null,
+        };
+        memberByIdMap.set(newMemberId, newMemberRec);
+        memberByNoMap.set(memNo, newMemberRec);
         insertedCount++;
       }
     }
 
     // 6. Sirkulasi (edit existing + insert new loans from Sheet)
+    const loanByIdMap = new Map<number, Record<string, any>>();
+    const loanIdByCodeMap = new Map<string, number>();
+    for (const l of db.prepare('SELECT * FROM loans').all() as Array<Record<string, any>>) {
+      loanByIdMap.set(Number(l.id), l);
+      if (l.loan_code) loanIdByCodeMap.set(String(l.loan_code), Number(l.id));
+    }
     for (const row of sheetMap.Sirkulasi || []) {
       const idNum = Number(row.id);
       if (Number.isInteger(idNum) && idNum > 0) {
         if (locallyDeleted.Sirkulasi.has(String(idNum))) continue;
         presentLoanIds.add(idNum);
         if (locallyEdited.Sirkulasi.has(String(idNum))) continue;
-        const cur = db.prepare('SELECT * FROM loans WHERE id = ?').get(idNum) as Record<string, any> | undefined;
+        const cur = loanByIdMap.get(idNum);
         if (!cur) continue;
         const dueDate = normalizeSheetDate(row.due_date, cur.due_date);
         const notes = cleanStr(row.notes, 250);
@@ -3268,9 +3704,9 @@ async function pullTargetUnlocked(
         const memNo = cleanStr(row.member_number, 60);
         if (!acc || !memNo) continue;
         const loanCode = cleanStr(row.loan_code, 60) || `PJ-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
-        const dupCode = db.prepare('SELECT id FROM loans WHERE loan_code = ?').get(loanCode) as { id: number } | undefined;
-        if (dupCode) {
-          presentLoanIds.add(dupCode.id);
+        const dupId = loanIdByCodeMap.get(loanCode);
+        if (dupId) {
+          presentLoanIds.add(dupId);
           continue;
         }
         const copy = db
@@ -3320,7 +3756,9 @@ async function pullTargetUnlocked(
           cleanStr(row.processed_by_name, 100) || `${actorUsername} (Sheets)`,
           cleanStr(row.notes, 250)
         );
-        presentLoanIds.add(Number(loanIns.lastInsertRowid));
+        const newLoanId = Number(loanIns.lastInsertRowid);
+        presentLoanIds.add(newLoanId);
+        loanIdByCodeMap.set(loanCode, newLoanId);
         db.prepare("UPDATE book_copies SET status = 'DIPINJAM', updated_at = datetime('now') WHERE id = ?").run(copy.id);
         const autoVisitIns = db.prepare(
           `INSERT INTO visits (visit_date, visit_time, visit_type, member_id, member_number_snapshot, visitor_name, gender, class_name_snapshot, group_count, purpose, recorded_by)
@@ -3340,7 +3778,13 @@ async function pullTargetUnlocked(
       }
     }
 
-    // 7. Inventaris_Sarana
+    // 7. Inventaris_Sarana (preloaded maps avoid N+1 SQLite queries)
+    const assetByIdMap = new Map<number, Record<string, any>>();
+    const assetByCodeMap = new Map<string, Record<string, any>>();
+    for (const a of db.prepare('SELECT * FROM inventory_assets').all() as Array<Record<string, any>>) {
+      assetByIdMap.set(Number(a.id), a);
+      if (a.asset_code) assetByCodeMap.set(String(a.asset_code), a);
+    }
     for (const row of sheetMap.Inventaris_Sarana || []) {
       const code = cleanStr(row.asset_code, 50);
       const name = cleanStr(row.name, 140);
@@ -3361,10 +3805,8 @@ async function pullTargetUnlocked(
       const notes = cleanStr(row.notes, 300);
 
       const existing =
-        (Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM inventory_assets WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined) ||
-        (db.prepare('SELECT * FROM inventory_assets WHERE asset_code = ?').get(code) as Record<string, any> | undefined);
+        (Number.isInteger(idNum) && idNum > 0 ? assetByIdMap.get(idNum) : undefined) ||
+        assetByCodeMap.get(code);
 
       if (existing) {
         if (locallyDeleted.Inventaris_Sarana.has(String(existing.id))) continue;
@@ -3391,12 +3833,31 @@ async function pullTargetUnlocked(
           `INSERT INTO inventory_assets (asset_code, name, category, location, acquired_date, condition, funding_source, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(code, name, category, location, acquiredDate, condition, fundingSource, notes);
-        presentAssetIds.add(Number(assetIns.lastInsertRowid));
+        const newAssetId = Number(assetIns.lastInsertRowid);
+        const insertedAsset = {
+          id: newAssetId,
+          asset_code: code,
+          name,
+          category,
+          location,
+          acquired_date: acquiredDate,
+          condition,
+          funding_source: fundingSource,
+          notes,
+          archived_at: null,
+        };
+        assetByIdMap.set(newAssetId, insertedAsset);
+        assetByCodeMap.set(code, insertedAsset);
+        presentAssetIds.add(newAssetId);
         insertedCount++;
       }
     }
 
-    // 8. Literasi_Program
+    // 8. Literasi_Program (preloaded map avoids N+1 SQLite queries)
+    const programByIdMap = new Map<number, Record<string, any>>();
+    for (const lp of db.prepare('SELECT * FROM literacy_programs').all() as Array<Record<string, any>>) {
+      programByIdMap.set(Number(lp.id), lp);
+    }
     for (const row of sheetMap.Literasi_Program || []) {
       const title = cleanStr(row.title, 180);
       if (!title) continue;
@@ -3416,10 +3877,7 @@ async function pullTargetUnlocked(
       const docNotes = cleanStr(row.documentation_notes, 1000);
       const evalSummary = cleanStr(row.evaluation_summary, 1000);
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM literacy_programs WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? programByIdMap.get(idNum) : undefined;
       if (existing) {
         presentProgramIds.add(Number(existing.id));
         const changed =
@@ -3442,12 +3900,18 @@ async function pullTargetUnlocked(
           `INSERT INTO literacy_programs (title, schedule_date, facilitator, target_participants, participants_count, status, documentation_notes, evaluation_summary)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(title, scheduleDate, facilitator, targetParticipants, pCount, status, docNotes, evalSummary);
-        presentProgramIds.add(Number(progIns.lastInsertRowid));
+        const newProgId = Number(progIns.lastInsertRowid);
+        programByIdMap.set(newProgId, { id: newProgId, title });
+        presentProgramIds.add(newProgId);
         insertedCount++;
       }
     }
 
-    // 9. Jurnal_Membaca
+    // 9. Jurnal_Membaca (preloaded map avoids N+1 SQLite queries)
+    const journalByIdMap = new Map<number, Record<string, any>>();
+    for (const rj of db.prepare('SELECT * FROM reading_journals').all() as Array<Record<string, any>>) {
+      journalByIdMap.set(Number(rj.id), rj);
+    }
     for (const row of sheetMap.Jurnal_Membaca || []) {
       const studentName = cleanStr(row.student_name, 140);
       const bookTitle = cleanStr(row.book_title, 200);
@@ -3465,10 +3929,7 @@ async function pullTargetUnlocked(
       const keyLesson = cleanStr(row.key_lesson, 600);
       const recommendation = cleanStr(row.recommendation, 500);
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM reading_journals WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? journalByIdMap.get(idNum) : undefined;
       if (existing) {
         presentJournalIds.add(Number(existing.id));
         const changed =
@@ -3491,12 +3952,18 @@ async function pullTargetUnlocked(
           `INSERT INTO reading_journals (student_name, class_name, journal_date, book_title, book_author, summary, key_lesson, recommendation)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(studentName, className, journalDate, bookTitle, bookAuthor, summary, keyLesson, recommendation);
-        presentJournalIds.add(Number(jIns.lastInsertRowid));
+        const newJId = Number(jIns.lastInsertRowid);
+        journalByIdMap.set(newJId, { id: newJId, student_name: studentName, book_title: bookTitle });
+        presentJournalIds.add(newJId);
         insertedCount++;
       }
     }
 
-    // 9b. Survei_Kepuasan (F-06 Survei Kepuasan Pemustaka)
+    // 9b. Survei_Kepuasan (F-06 Survei Kepuasan Pemustaka; preloaded map avoids N+1 queries)
+    const surveyByIdMap = new Map<number, Record<string, any>>();
+    for (const sv of db.prepare('SELECT * FROM satisfaction_surveys').all() as Array<Record<string, any>>) {
+      surveyByIdMap.set(Number(sv.id), sv);
+    }
     const parseSurveyScoreCell = (val: unknown, fallback = 3): number => {
       const s = String(val ?? '').trim();
       const lead = s.match(/^([1-4])(?:\b|\s|\()/);
@@ -3533,10 +4000,7 @@ async function pullTargetUnlocked(
       const collectionAvail = parseSurveyScoreCell(row.collection_availability, 3);
       const suggestion = cleanStr(row.suggestion, 600);
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM satisfaction_surveys WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? surveyByIdMap.get(idNum) : undefined;
       if (existing) {
         presentSurveyIds.add(Number(existing.id));
         const changed =
@@ -3560,6 +4024,7 @@ async function pullTargetUnlocked(
           `INSERT INTO satisfaction_surveys (id, survey_date, respondent_role, ease_finding_books, staff_friendliness, room_comfort, collection_availability, suggestion)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(idNum, surveyDate, respondentRole, easeFinding, staffFriendly, roomComfort, collectionAvail, suggestion);
+        surveyByIdMap.set(idNum, { id: idNum });
         presentSurveyIds.add(idNum);
         insertedCount++;
       } else {
@@ -3569,12 +4034,18 @@ async function pullTargetUnlocked(
              VALUES (?, ?, ?, ?, ?, ?, ?)`
           )
           .run(surveyDate, respondentRole, easeFinding, staffFriendly, roomComfort, collectionAvail, suggestion);
-        presentSurveyIds.add(Number(svIns.lastInsertRowid));
+        const newSvId = Number(svIns.lastInsertRowid);
+        surveyByIdMap.set(newSvId, { id: newSvId });
+        presentSurveyIds.add(newSvId);
         insertedCount++;
       }
     }
 
-    // 10. Kunjungan (edit existing & insert new)
+    // 10. Kunjungan (edit existing & insert new; preloaded map avoids N+1 queries)
+    const visitByIdMap = new Map<number, Record<string, any>>();
+    for (const v of db.prepare('SELECT * FROM visits').all() as Array<Record<string, any>>) {
+      visitByIdMap.set(Number(v.id), v);
+    }
     const kunjunganHeaderRow = (rangeLookup.get('kunjungan')?.[0] || []).map((h) =>
       String(h ?? '').trim().toLowerCase()
     );
@@ -3597,10 +4068,7 @@ async function pullTargetUnlocked(
       const purpose = cleanStr(row.purpose, 200);
       const parsedVGender = vType === 'INDIVIDU' ? normalizeSheetGender(row.gender || row.jenis_kelamin) : '';
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM visits WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? visitByIdMap.get(idNum) : undefined;
 
       if (existing) {
         presentVisitIds.add(Number(existing.id));
@@ -3637,12 +4105,18 @@ async function pullTargetUnlocked(
           purpose,
           cleanStr(row.recorded_by, 100) || `${actorUsername} (Sheets)`
         );
-        presentVisitIds.add(Number(vIns.lastInsertRowid));
+        const newVId = Number(vIns.lastInsertRowid);
+        visitByIdMap.set(newVId, { id: newVId });
+        presentVisitIds.add(newVId);
         insertedCount++;
       }
     }
 
-    // 11. Administrasi_SOP
+    // 11. Administrasi_SOP (preloaded map avoids N+1 queries)
+    const adminDocByIdMap = new Map<number, Record<string, any>>();
+    for (const ad of db.prepare('SELECT * FROM admin_documents').all() as Array<Record<string, any>>) {
+      adminDocByIdMap.set(Number(ad.id), ad);
+    }
     for (const row of sheetMap.Administrasi_SOP || []) {
       const title = cleanStr(row.title, 200);
       const docType = cleanStr(row.doc_type, 40);
@@ -3662,10 +4136,7 @@ async function pullTargetUnlocked(
         : 'DRAFT';
       const approvedBy = cleanStr(row.approved_by, 100);
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM admin_documents WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? adminDocByIdMap.get(idNum) : undefined;
       if (existing) {
         presentAdminDocIds.add(Number(existing.id));
         const changed =
@@ -3698,12 +4169,18 @@ async function pullTargetUnlocked(
           cleanStr(row.created_by, 100) || `${actorUsername} (Sheets)`,
           approvedBy
         );
-        presentAdminDocIds.add(Number(docIns.lastInsertRowid));
+        const newDocId = Number(docIns.lastInsertRowid);
+        adminDocByIdMap.set(newDocId, { id: newDocId });
+        presentAdminDocIds.add(newDocId);
         insertedCount++;
       }
     }
 
-    // 11b. Keuangan_Perpustakaan (Pemasukan & Pengeluaran Manual 2 arah)
+    // 11b. Keuangan_Perpustakaan (Pemasukan & Pengeluaran Manual 2 arah; preloaded map avoids N+1 queries)
+    const financeByIdMap = new Map<number, Record<string, any>>();
+    for (const fe of db.prepare('SELECT * FROM library_finance_entries').all() as Array<Record<string, any>>) {
+      financeByIdMap.set(Number(fe.id), fe);
+    }
     for (const row of sheetMap.Keuangan_Perpustakaan || []) {
       const description = cleanStr(row.description, 300);
       const amount = parseSheetMoneyInt(row.amount, 0);
@@ -3731,10 +4208,7 @@ async function pullTargetUnlocked(
       const referenceNote = cleanStr(row.reference_note, 150);
       const recordedBy = cleanStr(row.recorded_by, 100) || `${actorUsername} (Sheets)`;
 
-      const existing =
-        Number.isInteger(idNum) && idNum > 0
-          ? (db.prepare('SELECT * FROM library_finance_entries WHERE id = ?').get(idNum) as Record<string, any> | undefined)
-          : undefined;
+      const existing = Number.isInteger(idNum) && idNum > 0 ? financeByIdMap.get(idNum) : undefined;
 
       if (existing) {
         presentFinanceIds.add(Number(existing.id));
@@ -3760,6 +4234,7 @@ async function pullTargetUnlocked(
           `INSERT INTO library_finance_entries (id, entry_date, entry_type, category, description, amount, reference_note, recorded_by)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
         ).run(idNum, entryDate, entryType, category, description, amount, referenceNote, recordedBy);
+        financeByIdMap.set(idNum, { id: idNum });
         presentFinanceIds.add(idNum);
         sheetModifiedFinanceIds.add(idNum);
         insertedCount++;
@@ -3771,6 +4246,7 @@ async function pullTargetUnlocked(
           )
           .run(entryDate, entryType, category, description, amount, referenceNote, recordedBy);
         const newFinId = Number(finIns.lastInsertRowid);
+        financeByIdMap.set(newFinId, { id: newFinId });
         presentFinanceIds.add(newFinId);
         sheetModifiedFinanceIds.add(newFinId);
         insertedCount++;
@@ -4579,7 +5055,10 @@ async function pullTargetUnlocked(
       needPushBackFromAcademicYears ||
       eksemplarNeedsPush
     ) {
-      await pushTargetUnlocked(db, target).catch(() => {});
+      await pushTargetUnlocked(db, target, {
+        prebuiltPayloads: postPullPayloads,
+        currentSheetValueRanges: valueRanges,
+      }).catch(() => {});
     } else if (updatedCount > 0 || deletedCount > 0) {
       setSettingValue(db, 'google_sheets_last_hash', computeSnapshotHash(postPullPayloads));
       setSettingValue(db, 'google_sheets_dirty', '0');
@@ -4644,7 +5123,8 @@ export async function pullSheetsToDatabaseAuto(
 async function runConflictSafeAutoSyncUnlocked(
   db: DatabaseSync,
   target: SyncTarget,
-  actorUsername: string
+  actorUsername: string,
+  options?: { enableAutoSyncOnChange?: boolean }
 ): Promise<{
   mode: 'push' | 'pull';
   pushed: boolean;
@@ -4653,8 +5133,100 @@ async function runConflictSafeAutoSyncUnlocked(
   insertedCount: number;
   deletedCount: number;
   syncedAt: string;
+  inlineEnabledAutoSync?: boolean;
 }> {
-  const batchRes = await fetchSheetBatchValues(db, target);
+  const localChangedPre = hasPendingLocalChanges(db);
+  const baseSnapshotPre = loadSyncedSnapshot(db);
+  const hasUpgradeNewTabsPre = Boolean(
+    baseSnapshotPre && SIPUS_SHEET_TABS.some((t) => !Object.prototype.hasOwnProperty.call(baseSnapshotPre, t))
+  );
+
+  let smartPullFallbackBatch: any = null;
+  if (
+    target.mode === 'apps_script' &&
+    localChangedPre &&
+    baseSnapshotPre &&
+    !hasUpgradeNewTabsPre &&
+    getSettingValue(db, 'google_apps_script_schema_version') === LATEST_APPS_SCRIPT_SCHEMA_VERSION
+  ) {
+    const rawCache = loadRawTabCache(db);
+    const knownRawHashes: Record<string, string> = {};
+    let allTabsCached = true;
+    for (const tab of SIPUS_SHEET_TABS) {
+      if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
+        knownRawHashes[tab] = rawCache.hashes[tab];
+      } else {
+        allTabsCached = false;
+        break;
+      }
+    }
+
+    if (allTabsCached) {
+      const currentLocalPayloads = buildExportPayloads(db);
+      const changedTabs: SipusTabName[] = [];
+      for (const tab of SIPUS_SHEET_TABS) {
+        if (
+          JSON.stringify(normalizeSheetMatrix(rawCache.values[tab])) !==
+          JSON.stringify(normalizeSheetMatrix(currentLocalPayloads[tab]))
+        ) {
+          changedTabs.push(tab);
+        }
+      }
+
+      if (changedTabs.length > 0) {
+        const appUrl = getNonLoopbackPublicAppUrl(db);
+        const partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
+        for (const tab of changedTabs) {
+          partialData[tab] = currentLocalPayloads[tab];
+        }
+        const smartRes = await appsScriptFetch(target.url, {
+          action: 'smart_push',
+          schemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
+          token: target.token,
+          ...(appUrl ? { appUrl } : {}),
+          ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
+          tabs: [...SIPUS_SHEET_TABS],
+          knownRawHashes,
+          data: partialData,
+        });
+
+        applyAppsScriptMetadata(db, smartRes);
+
+        if (smartRes.mode === 'pushed') {
+          updateRawTabCacheAfterPush(db, changedTabs, partialData, smartRes.newRawHashes);
+          const syncedAt = String(smartRes.syncedAt || new Date().toISOString());
+          const snapshotHash = computeSnapshotHash(currentLocalPayloads);
+          const pushedValuesHash = computeNormalizedSheetHashFromPayloads(currentLocalPayloads);
+          setSettingValue(db, 'google_sheets_last_sync_at', syncedAt);
+          setSettingValue(db, 'google_sheets_last_hash', snapshotHash);
+          setSettingValue(db, 'google_sheets_last_pull_hash', pushedValuesHash);
+          setSettingValue(db, 'google_sheets_dirty', '0');
+          setSettingValue(db, 'google_sheets_last_error', '');
+          saveSyncedSnapshot(db, currentLocalPayloads);
+
+          return {
+            mode: 'push',
+            pushed: true,
+            changed: false,
+            updatedCount: 0,
+            insertedCount: 0,
+            deletedCount: 0,
+            syncedAt,
+            inlineEnabledAutoSync: Boolean(options?.enableAutoSyncOnChange && smartRes.autoSyncOnChange === true),
+          };
+        }
+
+        if (smartRes.mode === 'conflict_pull' && Array.isArray(smartRes.valueRanges)) {
+          const { missingCachedEntry } = hydrateAppsScriptValueRanges(db, smartRes, rawCache);
+          if (!missingCachedEntry) {
+            smartPullFallbackBatch = smartRes;
+          }
+        }
+      }
+    }
+  }
+
+  const batchRes = smartPullFallbackBatch ?? (await fetchSheetBatchValues(db, target));
   const valueRanges: Array<{ range: string; values?: unknown[][] }> = batchRes.valueRanges || [];
   const rawHash = computeNormalizedSheetHashFromValueRanges(valueRanges);
   const lastPullHash = getSettingValue(db, 'google_sheets_last_pull_hash');
@@ -4677,7 +5249,11 @@ async function runConflictSafeAutoSyncUnlocked(
       hasPendingLocal: localChanged,
     });
     if (hasPendingLocalChanges(db)) {
-      const pushRes = await pushTargetUnlocked(db, target);
+      const pushRes = await pushTargetUnlocked(db, target, {
+        ...(pullRes.changed ? {} : { prebuiltPayloads: currentLocalPayloads }),
+        currentSheetValueRanges: valueRanges,
+        enableAutoSyncOnChange: options?.enableAutoSyncOnChange,
+      });
       return {
         mode: 'push',
         pushed: true,
@@ -4686,6 +5262,7 @@ async function runConflictSafeAutoSyncUnlocked(
         insertedCount: pullRes.insertedCount,
         deletedCount: pullRes.deletedCount,
         syncedAt: pushRes.syncedAt,
+        inlineEnabledAutoSync: pushRes.inlineEnabledAutoSync,
       };
     }
     return {
@@ -4700,7 +5277,10 @@ async function runConflictSafeAutoSyncUnlocked(
   }
 
   if (localChanged && !sheetChanged) {
-    const pushRes = await pushTargetUnlocked(db, target);
+    const pushRes = await pushTargetUnlocked(db, target, {
+      currentSheetValueRanges: valueRanges,
+      enableAutoSyncOnChange: options?.enableAutoSyncOnChange,
+    });
     return {
       mode: 'push',
       pushed: true,
@@ -4709,6 +5289,7 @@ async function runConflictSafeAutoSyncUnlocked(
       insertedCount: 0,
       deletedCount: 0,
       syncedAt: pushRes.syncedAt,
+      inlineEnabledAutoSync: pushRes.inlineEnabledAutoSync,
     };
   }
 
@@ -4721,7 +5302,11 @@ async function runConflictSafeAutoSyncUnlocked(
       hasPendingLocal: true,
       skipPushBack: true,
     });
-    const pushRes = await pushTargetUnlocked(db, target);
+    const pushRes = await pushTargetUnlocked(db, target, {
+      ...(pullRes.changed ? {} : { prebuiltPayloads: currentLocalPayloads }),
+      currentSheetValueRanges: valueRanges,
+      enableAutoSyncOnChange: options?.enableAutoSyncOnChange,
+    });
     return {
       mode: 'push',
       pushed: true,
@@ -4730,6 +5315,7 @@ async function runConflictSafeAutoSyncUnlocked(
       insertedCount: pullRes.insertedCount,
       deletedCount: pullRes.deletedCount,
       syncedAt: pushRes.syncedAt,
+      inlineEnabledAutoSync: pushRes.inlineEnabledAutoSync,
     };
   }
 
@@ -4798,6 +5384,7 @@ type AutoSyncOutcome = {
   insertedCount: number;
   deletedCount: number;
   syncedAt: string;
+  inlineEnabledAutoSync?: boolean;
 };
 
 const autoSyncInFlightByDb = new WeakMap<DatabaseSync, Map<string, Promise<AutoSyncOutcome>>>();
@@ -4806,7 +5393,8 @@ const autoSyncFollowUpByDb = new WeakMap<DatabaseSync, Set<string>>();
 export async function syncAutoWithSheetsAuto(
   db: DatabaseSync,
   actorUsername: string,
-  oauthAccessToken?: string
+  oauthAccessToken?: string,
+  options?: { enableAutoSyncOnChange?: boolean }
 ): Promise<AutoSyncOutcome> {
   const target = await resolveSyncTarget(db, oauthAccessToken);
   if (!target) {
@@ -4835,7 +5423,7 @@ export async function syncAutoWithSheetsAuto(
 
   const runLoop = (async (): Promise<AutoSyncOutcome> => {
     let outcome = await runWithSheetLock(target.lockKey, () =>
-      runConflictSafeAutoSyncUnlocked(db, target, actorUsername)
+      runConflictSafeAutoSyncUnlocked(db, target, actorUsername, options)
     );
     while (dbFollowUp.has(coalesceKey)) {
       dbFollowUp.delete(coalesceKey);
@@ -4843,7 +5431,7 @@ export async function syncAutoWithSheetsAuto(
       const latestSt = getSheetsIntegrationStatus(db);
       if (!latestSt.connected || !latestSt.autoSync) break;
       outcome = await runWithSheetLock(target.lockKey, () =>
-        runConflictSafeAutoSyncUnlocked(db, target, actorUsername)
+        runConflictSafeAutoSyncUnlocked(db, target, actorUsername, options)
       );
     }
     return outcome;
@@ -4859,7 +5447,8 @@ export async function syncAutoWithSheetsAuto(
 export async function syncMutationToSheetsNow(
   db: DatabaseSync,
   actorUsername: string,
-  oauthAccessToken?: string
+  oauthAccessToken?: string,
+  options?: { enableAutoSyncOnChange?: boolean }
 ): Promise<{
   connected: boolean;
   synced: boolean;
@@ -4867,6 +5456,7 @@ export async function syncMutationToSheetsNow(
   mode?: 'push' | 'pull' | 'none';
   reason?: string;
   syncedAt?: string;
+  inlineEnabledAutoSync?: boolean;
 }> {
   const st = getSheetsIntegrationStatus(db);
   if (!st.connected) {
@@ -4896,13 +5486,19 @@ export async function syncMutationToSheetsNow(
   }
 
   try {
-    const syncRes = await syncAutoWithSheetsAuto(db, actorUsername || 'auto-mutation', oauthAccessToken || undefined);
+    const syncRes = await syncAutoWithSheetsAuto(
+      db,
+      actorUsername || 'auto-mutation',
+      oauthAccessToken || undefined,
+      options
+    );
     return {
       connected: true,
       synced: true,
       queued: false,
       mode: syncRes.mode,
       syncedAt: syncRes.syncedAt,
+      inlineEnabledAutoSync: Boolean(syncRes.inlineEnabledAutoSync),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan perubahan ke Google Spreadsheet.';
@@ -4978,6 +5574,9 @@ export async function connectAppsScriptBridge(
   setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', actorUsername);
   setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actorUsername);
   setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
+  if (probe.schemaVersion) {
+    setSettingValue(db, 'google_apps_script_schema_version', String(probe.schemaVersion), actorUsername);
+  }
   setSettingValue(db, 'google_sheets_last_error', '', actorUsername);
 
   const target: SyncTarget = {
@@ -4996,11 +5595,11 @@ export async function connectAppsScriptBridge(
         skipPushBack: true,
         isInitialConnectPull: true,
       });
-      const pushRes = await pushTargetUnlocked(db, target);
+      const pushRes = await pushTargetUnlocked(db, target, { forceFull: true });
       syncResult = { ...pullRes, rowCounts: pushRes.rowCounts, syncedAt: pushRes.syncedAt };
       return pushRes.syncedAt;
     }
-    const pushRes = await pushTargetUnlocked(db, target);
+    const pushRes = await pushTargetUnlocked(db, target, { forceFull: true });
     syncResult = pushRes;
     return pushRes.syncedAt;
   });
@@ -5031,6 +5630,9 @@ export async function installAppsScriptAutoTriggersRemote(
   });
   const triggersInstalled = Boolean(res.triggersInstalled);
   setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
+  if (res.schemaVersion) {
+    setSettingValue(db, 'google_apps_script_schema_version', String(res.schemaVersion), actorUsername);
+  }
   return {
     triggersInstalled,
     autoSyncOnChange: res.autoSyncOnChange !== false,
@@ -5079,11 +5681,13 @@ export async function resumeAndSyncAfterStockOpname(
   }
 
   // Ensure Stock Opname changes (sessions, items, damage/missing sheets, and catalog copy updates)
-  // are treated as pending and pushed cleanly BEFORE enabling GAS triggers remotely (avoids GAS LockService contention).
+  // are pushed cleanly and, when GAS confirms inline enableAutoSyncOnChange, avoid a redundant second RPC call.
   setSettingValue(db, 'google_sheets_dirty', '1', actorUsername || 'stock-opname-resume');
-  const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken);
+  const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken, {
+    enableAutoSyncOnChange: true,
+  });
 
-  if (preStatus.mode === 'apps_script') {
+  if (preStatus.mode === 'apps_script' && !sheetsSync.inlineEnabledAutoSync) {
     await Promise.race([
       setAppsScriptAutoSyncRemote(db, true, actorUsername),
       new Promise<void>((resolve) => setTimeout(resolve, 2500)),
