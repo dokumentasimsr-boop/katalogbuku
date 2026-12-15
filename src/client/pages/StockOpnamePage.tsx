@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import {
   Barcode,
@@ -309,7 +309,11 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   const [syncToCatalog, setSyncToCatalog] = useState(true);
   const [finalizeConfirmOpen, setFinalizeConfirmOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<StockOpnameHeader | null>(null);
+  const [deletingOpname, setDeletingOpname] = useState(false);
   const [printMode, setPrintMode] = useState<PrintMode>('NONE');
+
+  const opnameListSeqRef = useRef(0);
+  const opnameDetailSeqRef = useRef(0);
 
   // Auto-Sync timed pause state during Stock Opname
   const [sheetsStatus, setSheetsStatus] = useState<SheetsStatusData | null>(null);
@@ -342,6 +346,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   }, []);
 
   const openOpnameDetail = useCallback(async (id: number) => {
+    const seq = ++opnameDetailSeqRef.current;
     try {
       const res = await apiRequest<{
         stock_opname: StockOpnameHeader;
@@ -351,6 +356,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
         missing_items: StockOpnameItem[];
         defaults: PrintDefaults;
       }>(`/stock-opnames/${id}`);
+      if (seq !== opnameDetailSeqRef.current) return;
       const h = res.stock_opname;
       setActiveOpname(h);
       setRecap(res.recap);
@@ -372,20 +378,30 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
         recommendations: h.recommendations || '',
       });
     } catch (err) {
+      if (seq !== opnameDetailSeqRef.current) return;
       showToast(err instanceof Error ? err.message : 'Gagal memuat detail stock opname.', 'error');
     }
   }, [showToast, user.full_name]);
 
   const loadOpnames = useCallback(
     async (selectId?: number) => {
+      const seq = ++opnameListSeqRef.current;
       try {
         const res = await apiRequest<{ stock_opnames: StockOpnameHeader[] }>('/stock-opnames');
+        if (seq !== opnameListSeqRef.current) return;
         const list = res.stock_opnames || [];
         setOpnames(list);
-        const targetId = selectId ?? activeOpname?.id ?? (list.length > 0 ? list[0].id : undefined);
-        if (targetId && list.some((s) => s.id === targetId)) {
+        const preferredId = selectId ?? activeOpname?.id;
+        const targetId =
+          preferredId && list.some((s) => s.id === preferredId)
+            ? preferredId
+            : list.length > 0
+            ? list[0].id
+            : undefined;
+        if (targetId !== undefined) {
           await openOpnameDetail(targetId);
-        } else if (list.length === 0) {
+        } else {
+          opnameDetailSeqRef.current++;
           setActiveOpname(null);
           setRecap(null);
           setItems([]);
@@ -393,6 +409,7 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
           setMissingItems([]);
         }
       } catch (err) {
+        if (seq !== opnameListSeqRef.current) return;
         showToast(err instanceof Error ? err.message : 'Gagal memuat daftar stock opname.', 'error');
       }
     },
@@ -703,10 +720,12 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
   };
 
   const handleDeleteOpname = async () => {
-    if (!deleteTarget) return;
+    if (!deleteTarget || deletingOpname) return;
+    const target = deleteTarget;
+    setDeletingOpname(true);
     try {
       const res = await apiRequest<{ ok: boolean; sheetsStatus?: SheetsStatusData }>(
-        `/stock-opnames/${deleteTarget.id}`,
+        `/stock-opnames/${target.id}`,
         { method: 'DELETE' }
       );
       if (res.sheetsStatus) {
@@ -717,12 +736,25 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
           })
         );
       }
-      window.dispatchEvent(new CustomEvent('sipus:data-updated'));
-      showToast(`Sesi ${deleteTarget.opname_code} dihapus.`);
+      const remaining = opnames.filter((s) => s.id !== target.id);
+      const nextSelectId =
+        activeOpname?.id === target.id ? remaining[0]?.id : activeOpname?.id ?? remaining[0]?.id;
+      setOpnames(remaining);
+      if (activeOpname?.id === target.id) {
+        opnameDetailSeqRef.current++;
+        setActiveOpname(null);
+        setRecap(null);
+        setItems([]);
+        setDamagedItems([]);
+        setMissingItems([]);
+      }
       setDeleteTarget(null);
-      await loadOpnames();
+      showToast(`Sesi ${target.opname_code} dihapus.`);
+      await loadOpnames(nextSelectId);
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal menghapus sesi stock opname.', 'error');
+    } finally {
+      setDeletingOpname(false);
     }
   };
 
@@ -2369,8 +2401,11 @@ export function StockOpnamePage({ user, embedded = false }: { user: AuthUser; em
         description={`Sesi "${deleteTarget?.opname_code}" dan seluruh daftar pemeriksaannya akan dihapus dari aplikasi dan Google Sheets.`}
         confirmLabel="Hapus Sesi"
         destructive
+        loading={deletingOpname}
         onConfirm={handleDeleteOpname}
-        onCancel={() => setDeleteTarget(null)}
+        onCancel={() => {
+          if (!deletingOpname) setDeleteTarget(null);
+        }}
       />
     </div>
   );

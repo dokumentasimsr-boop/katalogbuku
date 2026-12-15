@@ -5483,6 +5483,211 @@ test('28. Permanent Stock Opname History, Sheets Restoration, Sesi Terupdate Pro
   assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === so1Code));
 });
 
+test('29. Deleted Stock Opname Sessions Never Resurrect Across Pull, Paused Sync, Missing Baseline, or Second Container', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const gasUrl = 'https://script.google.com/macros/s/AKfycbNoResurrectSO29/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_so_no_resurrect_029',
+    title: 'SIPUS SO Tombstone Test',
+    values: {},
+  };
+
+  let blockPush = false;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith(gasUrl)) {
+      return origFetch(input, init);
+    }
+    const payload = JSON.parse(String(init?.body || '{}'));
+    if (payload.action === 'pull') {
+      const tabs: string[] = payload.tabs || Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'push') {
+      if (blockPush) {
+        return new Response(
+          JSON.stringify({ ok: false, error: 'Simulated temporary push failure' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      const data = payload.data || {};
+      for (const [tab, rows] of Object.entries(data)) {
+        gasStore.values[tab] = rows as unknown[][];
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          triggersInstalled: true,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(JSON.stringify({ ok: true, triggersInstalled: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admindel29', full_name: 'Admin Tombstone', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Tafsir Al-Misbah',
+      author: 'Quraish Shihab',
+      ddc_class: '297.1',
+      copies: [{ accession_number: 'NR-001', rack_id: rackId }],
+    },
+  });
+
+  const conn = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(conn.status, 200);
+
+  // 1) Create Session A, sync to Sheets, wipe baseline + mutate Sheet externally, then DELETE Session A
+  const soA = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: adminToken,
+    body: { opname_date: '2026-10-01', scope_type: 'ALL', ba_number: 'BA-A/2026' },
+  });
+  assert.equal(soA.status, 201);
+  const soAId = soA.data.id as number;
+  const soACode = soA.data.opnameCode as string;
+
+  await ctx.req(`/stock-opnames/${soAId}/scan`, {
+    method: 'POST',
+    token: adminToken,
+    body: { code: 'NR-001', finding: 'TIDAK_DITEMUKAN', follow_up_plan: 'Cari lagi' },
+  });
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === soACode));
+
+  // Simulate missing baseSnapshot AND external Sheet change right before clicking Delete
+  ctx.db.prepare("DELETE FROM library_settings WHERE key IN ('google_sheets_last_baseline', 'google_sheets_last_pull_hash')").run();
+  const prof = gasStore.values.Pengaturan_Profil || [];
+  const jamRow = prof.find((r) => r[0] === 'jam_layanan');
+  if (jamRow) jamRow[1] = 'Senin-Jumat 07.00-15.00';
+
+  const delA = await ctx.req(`/stock-opnames/${soAId}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(delA.status, 200);
+  const afterDelA = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(afterDelA.data.stock_opnames.length, 0, 'Session A must stay deleted even without baseline + sheetChanged');
+  assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === soACode));
+
+  // 2) Create Session B & Session C (pausing auto-sync), delete Session B while push is blocked, then pull while Sheet still holds B
+  const soB = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: adminToken,
+    body: { opname_date: '2026-10-02', scope_type: 'ALL', ba_number: 'BA-B/2026' },
+  });
+  assert.equal(soB.status, 201);
+  const soBId = soB.data.id as number;
+  const soBCode = soB.data.opnameCode as string;
+
+  const soC = await ctx.req('/stock-opnames', {
+    method: 'POST',
+    token: adminToken,
+    body: { opname_date: '2026-10-03', scope_type: 'ALL', ba_number: 'BA-C/2026', auto_sync_pause_minutes: 15 },
+  });
+  assert.equal(soC.status, 201);
+  const soCCode = soC.data.opnameCode as string;
+
+  // Manually force a push while paused so Sheet has both B and C
+  const manualPush = await ctx.req('/sheets/push', { method: 'POST', token: adminToken });
+  assert.equal(manualPush.status, 200);
+  assert.ok((gasStore.values.Stock_Opname || []).some((r) => r[1] === soBCode));
+
+  // Block push temporarily and delete B while C is still BERJALAN (paused)
+  blockPush = true;
+  const delB = await ctx.req(`/stock-opnames/${soBId}`, {
+    method: 'DELETE',
+    token: adminToken,
+  });
+  assert.equal(delB.status, 200);
+
+  // Even while Sheet STILL contains B and we pull, B MUST NOT resurrect!
+  ctx.db.prepare("DELETE FROM library_settings WHERE key = 'google_sheets_last_pull_hash'").run();
+  const pullWhileBlocked = await ctx.req('/sheets/pull', { method: 'POST', token: adminToken });
+  assert.equal(pullWhileBlocked.status, 200);
+  const listAfterPull = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(listAfterPull.data.stock_opnames.length, 1);
+  assert.equal(listAfterPull.data.stock_opnames[0].opname_code, soCCode);
+
+  // Unblock push & run sync-auto (manual): Sheet is cleaned of B and tombstone persists in Pengaturan_Profil
+  blockPush = false;
+  const syncClean = await ctx.req('/sheets/sync-auto', {
+    method: 'POST',
+    token: adminToken,
+    body: { manual: true },
+  });
+  assert.equal(syncClean.status, 200);
+  assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === soBCode));
+  const tombstoneRow = (gasStore.values.Pengaturan_Profil || []).find((r) => r[0] === 'stock_opname_deleted_codes');
+  assert.ok(tombstoneRow && String(tombstoneRow[1]).includes(soBCode));
+
+  // 3) Simulate a stale warm container DB that still had Session B locally & pulls from Sheet -> tombstone removes B locally instead of pushing it back
+  ctx.db
+    .prepare(
+      `INSERT INTO stock_opnames (
+         opname_code, opname_date, scope_type, scope_value, scope_label, ba_number, academic_year,
+         headmaster_name, head_library_name, executor_name, team_members, status, created_by
+       ) VALUES (?, '2026-10-02', 'ALL', '', 'Seluruh Koleksi', 'BA-B/2026', '2026/2027', '-', '-', '-', '-', 'BERJALAN', 'stale')`
+    )
+    .run(soBCode);
+  // Stale container clears last_pull_hash & dirty flag and also receives stale Stock_Opname row
+  ctx.db.prepare("UPDATE library_settings SET value = '' WHERE key IN ('google_sheets_last_pull_hash', 'stock_opname_deleted_codes')").run();
+  ctx.db.prepare("UPDATE library_settings SET value = '0' WHERE key = 'google_sheets_dirty'").run();
+
+  const warmContainerSync = await ctx.req('/sheets/pull', { method: 'POST', token: adminToken });
+  assert.equal(warmContainerSync.status, 200);
+  const afterWarmSync = await ctx.req('/stock-opnames', { token: adminToken });
+  assert.equal(afterWarmSync.data.stock_opnames.length, 1);
+  assert.equal(afterWarmSync.data.stock_opnames[0].opname_code, soCCode);
+  assert.ok(!(gasStore.values.Stock_Opname || []).some((r) => r[1] === soBCode));
+});
+
+
 
 
 

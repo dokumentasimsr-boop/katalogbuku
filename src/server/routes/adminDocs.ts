@@ -15,8 +15,10 @@ import {
   VALID_OPNAME_FINDINGS,
 } from '../stockOpnameService.ts';
 import {
+  clearDeletedOpnameCode,
   getSheetsIntegrationStatus,
   hasActiveStockOpnameSession,
+  recordDeletedOpnameCode,
   resumeAndSyncAfterStockOpname,
   setAppsScriptAutoSyncRemote,
   setAutoSyncPauseState,
@@ -525,6 +527,8 @@ export function createAdminDocsRouter(db: DatabaseSync) {
         }
 
         const totals = recomputeOpnameTotals(db, opnameId);
+
+        clearDeletedOpnameCode(db, opnameCode, req.user!.username);
 
         writeAuditLog(db, {
           userId: req.user!.id,
@@ -1052,23 +1056,33 @@ export function createAdminDocsRouter(db: DatabaseSync) {
     requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
     async (req: AuthenticatedRequest, res) => {
       const opnameId = Number(req.params.id);
-      const existing = db.prepare('SELECT id, opname_code FROM stock_opnames WHERE id = ?').get(opnameId) as
-        | { id: number; opname_code: string }
-        | undefined;
-      if (!existing) return res.status(404).json({ error: 'Sesi stock opname tidak ditemukan.' });
+      const deleted = withImmediateTransaction(db, () => {
+        const existing = db.prepare('SELECT id, opname_code FROM stock_opnames WHERE id = ?').get(opnameId) as
+          | { id: number; opname_code: string }
+          | undefined;
+        if (!existing) return null;
 
-      db.prepare('DELETE FROM stock_opnames WHERE id = ?').run(opnameId);
+        db.prepare('DELETE FROM stock_opnames WHERE id = ?').run(opnameId);
+        recordDeletedOpnameCode(db, existing.opname_code, req.user!.username);
+        db.prepare(
+          `INSERT INTO library_settings (key, value, updated_at, updated_by)
+           VALUES ('google_sheets_dirty', '1', datetime('now'), ?)
+           ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now'), updated_by = excluded.updated_by`
+        ).run(req.user!.username);
 
-      writeAuditLog(db, {
-        userId: req.user!.id,
-        username: req.user!.username,
-        userRole: req.user!.role,
-        action: 'STOCK_OPNAME_DELETED',
-        entityType: 'STOCK_OPNAME',
-        entityId: opnameId,
-        detail: { opnameCode: existing.opname_code },
-        ipAddress: getClientIp(req),
+        writeAuditLog(db, {
+          userId: req.user!.id,
+          username: req.user!.username,
+          userRole: req.user!.role,
+          action: 'STOCK_OPNAME_DELETED',
+          entityType: 'STOCK_OPNAME',
+          entityId: opnameId,
+          detail: { opnameCode: existing.opname_code },
+          ipAddress: getClientIp(req),
+        });
+        return existing;
       });
+      if (!deleted) return res.status(404).json({ error: 'Sesi stock opname tidak ditemukan.' });
 
       const pauseReasonRow = db
         .prepare("SELECT value FROM library_settings WHERE key = 'google_sheets_auto_sync_pause_reason'")

@@ -268,7 +268,75 @@ const EDITABLE_SETTING_KEYS = new Set([
   'denda_per_hari',
   'finance_opening_balance',
   'tata_tertib',
+  'stock_opname_deleted_codes',
 ]);
+
+const MAX_DELETED_OPNAME_TOMBSTONES = 150;
+
+export function parseDeletedOpnameCodes(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of parsed) {
+      const code = String(item ?? '').trim().toUpperCase();
+      if (code && !seen.has(code)) {
+        seen.add(code);
+        out.push(code);
+      }
+    }
+    return out.slice(-MAX_DELETED_OPNAME_TOMBSTONES);
+  } catch {
+    return [];
+  }
+}
+
+export function getDeletedOpnameCodes(db: DatabaseSync): Set<string> {
+  return new Set(parseDeletedOpnameCodes(getSettingValue(db, 'stock_opname_deleted_codes')));
+}
+
+export function mergeDeletedOpnameCodesRaw(
+  localRaw: string | null | undefined,
+  incomingRaw: string | null | undefined
+): string {
+  const merged = new Set<string>([
+    ...parseDeletedOpnameCodes(localRaw),
+    ...parseDeletedOpnameCodes(incomingRaw),
+  ]);
+  return JSON.stringify([...merged].slice(-MAX_DELETED_OPNAME_TOMBSTONES));
+}
+
+export function recordDeletedOpnameCode(
+  db: DatabaseSync,
+  opnameCode: string,
+  actorUsername = 'system'
+): string[] {
+  const code = String(opnameCode || '').trim().toUpperCase();
+  const current = parseDeletedOpnameCodes(getSettingValue(db, 'stock_opname_deleted_codes'));
+  if (code && !current.includes(code)) {
+    current.push(code);
+  }
+  const nextList = current.slice(-MAX_DELETED_OPNAME_TOMBSTONES);
+  setSettingValue(db, 'stock_opname_deleted_codes', JSON.stringify(nextList), actorUsername);
+  return nextList;
+}
+
+export function clearDeletedOpnameCode(
+  db: DatabaseSync,
+  opnameCode: string,
+  actorUsername = 'system'
+): void {
+  const code = String(opnameCode || '').trim().toUpperCase();
+  if (!code) return;
+  const raw = getSettingValue(db, 'stock_opname_deleted_codes');
+  if (!raw) return;
+  const current = parseDeletedOpnameCodes(raw);
+  if (!current.includes(code)) return;
+  const nextList = current.filter((c) => c !== code);
+  setSettingValue(db, 'stock_opname_deleted_codes', JSON.stringify(nextList), actorUsername);
+}
 
 export type SyncMode = 'apps_script' | 'service_account' | 'oauth' | 'none';
 
@@ -2830,6 +2898,21 @@ async function pullTargetUnlocked(
     for (const row of sheetMap.Pengaturan_Profil || []) {
       const key = cleanStr(row.key, 80);
       if (!EDITABLE_SETTING_KEYS.has(key)) continue;
+      if (key === 'stock_opname_deleted_codes') {
+        const rawVal = cleanStr(row.value, 20000);
+        const cur = db.prepare('SELECT value FROM library_settings WHERE key = ?').get(key) as
+          | { value: string }
+          | undefined;
+        const mergedVal = mergeDeletedOpnameCodesRaw(cur?.value, rawVal);
+        if (!cur || cur.value !== mergedVal) {
+          setSettingValue(db, key, mergedVal, `${actorUsername} (Sheets)`);
+          updatedCount++;
+        }
+        if (mergedVal !== rawVal) {
+          needPushBackFromStockOpname = true;
+        }
+        continue;
+      }
       if (locallyEdited.Pengaturan_Profil.has(key)) continue;
       let val = cleanStr(row.value, 5000);
       if (key === 'finance_opening_balance' || key === 'denda_per_hari') {
@@ -3695,13 +3778,33 @@ async function pullTargetUnlocked(
     }
 
     // 11c. Stock_Opname, Daftar_Buku_Rusak & Daftar_Buku_Hilang (Sinkronisasi 2 Arah — Riwayat TIDAK pernah dihapus otomatis)
+    const deletedOpnameCodes = getDeletedOpnameCodes(db);
+    if (deletedOpnameCodes.size > 0) {
+      const localSoRows = db.prepare('SELECT id, opname_code FROM stock_opnames').all() as Array<{
+        id: number;
+        opname_code: string;
+      }>;
+      for (const soRow of localSoRows) {
+        const codeUpper = String(soRow.opname_code || '').trim().toUpperCase();
+        if (codeUpper && deletedOpnameCodes.has(codeUpper)) {
+          db.prepare('DELETE FROM stock_opnames WHERE id = ?').run(soRow.id);
+          deletedCount++;
+          needPushBackFromStockOpname = true;
+        }
+      }
+    }
+
     const restoredOpnameByCode = new Map<string, number>();
     const printDefaults = getSchoolPrintDefaults(db);
     for (const row of sheetMap.Stock_Opname || []) {
       const idNum = Number(row.id);
       const opnameCode = cleanStr(row.opname_code, 60);
       if (!Number.isInteger(idNum) || idNum <= 0 || !opnameCode) continue;
-      if (locallyDeleted.Stock_Opname.has(String(idNum))) continue;
+      const opnameCodeUpper = opnameCode.toUpperCase();
+      if (deletedOpnameCodes.has(opnameCodeUpper) || locallyDeleted.Stock_Opname.has(String(idNum))) {
+        needPushBackFromStockOpname = true;
+        continue;
+      }
       presentStockOpnameIds.add(idNum);
       if (locallyEdited.Stock_Opname.has(String(idNum))) continue;
       const existing = db
@@ -3800,6 +3903,11 @@ async function pullTargetUnlocked(
       .get() as { id: number; opname_code: string; status: string } | undefined;
 
     for (const row of sheetMap.Daftar_Buku_Rusak || []) {
+      const targetOpCodeRow = cleanStr(row.opname_code, 60);
+      if (targetOpCodeRow && deletedOpnameCodes.has(targetOpCodeRow.toUpperCase())) {
+        needPushBackFromStockOpname = true;
+        continue;
+      }
       const idNum = Number(row.id);
       if (Number.isInteger(idNum) && idNum > 0) {
         if (locallyDeleted.Daftar_Buku_Rusak.has(String(idNum))) continue;
@@ -3912,13 +4020,12 @@ async function pullTargetUnlocked(
         }
       } else {
         const code = cleanStr(row.barcode_eksemplar, 80);
-        const targetOpCode = cleanStr(row.opname_code, 60);
-        const targetSo =
-          (targetOpCode
-            ? (db.prepare('SELECT id, status FROM stock_opnames WHERE opname_code = ?').get(targetOpCode) as
-                | { id: number; status: string }
-                | undefined)
-            : latestSoRow) || latestSoRow;
+        const targetOpCode = targetOpCodeRow;
+        const targetSo = targetOpCode
+          ? (db.prepare('SELECT id, status FROM stock_opnames WHERE UPPER(opname_code) = UPPER(?)').get(targetOpCode) as
+              | { id: number; status: string }
+              | undefined)
+          : latestSoRow;
         if (!code || !targetSo || targetSo.status === 'DISAHKAN') continue;
         const matched = db
           .prepare(
@@ -3946,6 +4053,11 @@ async function pullTargetUnlocked(
     }
 
     for (const row of sheetMap.Daftar_Buku_Hilang || []) {
+      const targetOpCodeRow = cleanStr(row.opname_code, 60);
+      if (targetOpCodeRow && deletedOpnameCodes.has(targetOpCodeRow.toUpperCase())) {
+        needPushBackFromStockOpname = true;
+        continue;
+      }
       const idNum = Number(row.id);
       if (Number.isInteger(idNum) && idNum > 0) {
         if (locallyDeleted.Daftar_Buku_Hilang.has(String(idNum))) continue;
@@ -4047,13 +4159,12 @@ async function pullTargetUnlocked(
         }
       } else {
         const code = cleanStr(row.barcode_eksemplar, 80);
-        const targetOpCode = cleanStr(row.opname_code, 60);
-        const targetSo =
-          (targetOpCode
-            ? (db.prepare('SELECT id, status FROM stock_opnames WHERE opname_code = ?').get(targetOpCode) as
-                | { id: number; status: string }
-                | undefined)
-            : latestSoRow) || latestSoRow;
+        const targetOpCode = targetOpCodeRow;
+        const targetSo = targetOpCode
+          ? (db.prepare('SELECT id, status FROM stock_opnames WHERE UPPER(opname_code) = UPPER(?)').get(targetOpCode) as
+              | { id: number; status: string }
+              | undefined)
+          : latestSoRow;
         if (!code || !targetSo || targetSo.status === 'DISAHKAN') continue;
         const matched = db
           .prepare(
