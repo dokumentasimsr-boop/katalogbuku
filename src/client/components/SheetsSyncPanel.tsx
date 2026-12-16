@@ -35,6 +35,9 @@ export interface SheetsStatusData {
   requiresGoogleLogin?: boolean;
   hasServiceAccount?: boolean;
   appsScriptUrl?: string;
+  appsScriptSchemaVersion?: string;
+  latestAppsScriptSchemaVersion?: string;
+  scriptUpdateAvailable?: boolean;
   spreadsheetId: string;
   spreadsheetUrl: string;
   spreadsheetTitle: string;
@@ -617,6 +620,17 @@ export function SheetsSyncPanel({
                   </button>
                 </div>
               </div>
+              {status.scriptUpdateAvailable && (
+                <div className="p-3 rounded-lg border border-amber-300 bg-amber-50 text-amber-900 flex items-start gap-2 text-xs">
+                  <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div>
+                    <strong>Pembaruan tersedia untuk penyimpanan lebih cepat:</strong> Spreadsheet masih menggunakan
+                    skrip versi lama{status.appsScriptSchemaVersion ? ` (${status.appsScriptSchemaVersion})` : ''}. Klik{' '}
+                    <strong>Salin Code.gs Terbaru</strong> lalu terapkan versi baru di Google Apps Script agar
+                    peminjaman dan penyimpanan data langsung terkirim dalam 1 langkah (hanya baris yang berubah).
+                  </div>
+                </div>
+              )}
               <p className="text-slate-500">
                 Setelah memperbarui kode di <strong>Ekstensi → Apps Script</strong> lalu{' '}
                 <strong>Terapkan → Kelola deployment → Edit → Versi baru</strong>, klik{' '}

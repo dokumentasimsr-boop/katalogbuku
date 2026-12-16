@@ -1184,10 +1184,15 @@ function computeSnapshotHash(payloads: Record<string, Array<Array<string | numbe
   return crypto.createHash('sha256').update(JSON.stringify(payloads)).digest('hex');
 }
 
+const syncedSnapshotByDb = new WeakMap<DatabaseSync, { raw: string; parsed: SnapshotPayloads }>();
+
 function saveSyncedSnapshot(db: DatabaseSync, payloads: SnapshotPayloads) {
   try {
-    const b64 = zlib.gzipSync(Buffer.from(JSON.stringify(payloads))).toString('base64');
+    const b64 = zlib
+      .gzipSync(Buffer.from(JSON.stringify(payloads)), { level: zlib.constants.Z_BEST_SPEED })
+      .toString('base64');
     setSettingValue(db, 'google_sheets_last_snapshot', b64, 'sheets-sync');
+    syncedSnapshotByDb.set(db, { raw: b64, parsed: payloads });
   } catch {
     // ignore snapshot compression errors
   }
@@ -1195,10 +1200,19 @@ function saveSyncedSnapshot(db: DatabaseSync, payloads: SnapshotPayloads) {
 
 function loadSyncedSnapshot(db: DatabaseSync): SnapshotPayloads | null {
   const raw = getSettingValue(db, 'google_sheets_last_snapshot');
-  if (!raw) return null;
+  if (!raw) {
+    syncedSnapshotByDb.delete(db);
+    return null;
+  }
+  const cached = syncedSnapshotByDb.get(db);
+  if (cached && cached.raw === raw) {
+    return cached.parsed;
+  }
   try {
     const jsonStr = zlib.gunzipSync(Buffer.from(raw, 'base64')).toString('utf8');
-    return JSON.parse(jsonStr) as SnapshotPayloads;
+    const parsed = JSON.parse(jsonStr) as SnapshotPayloads;
+    syncedSnapshotByDb.set(db, { raw, parsed });
+    return parsed;
   } catch {
     return null;
   }
@@ -1300,7 +1314,9 @@ function loadRawTabCache(db: DatabaseSync): RawTabCache {
 function saveRawTabCache(db: DatabaseSync, cache: RawTabCache) {
   rawTabCacheByDb.set(db, cache);
   try {
-    const b64 = zlib.gzipSync(Buffer.from(JSON.stringify(cache))).toString('base64');
+    const b64 = zlib
+      .gzipSync(Buffer.from(JSON.stringify(cache)), { level: zlib.constants.Z_BEST_SPEED })
+      .toString('base64');
     setSettingValue(db, 'google_sheets_raw_cache', b64, 'sheets-sync');
   } catch {
     // Ignore compression errors
@@ -1330,6 +1346,19 @@ function getSettingValue(db: DatabaseSync, key: string): string {
   return row?.value || '';
 }
 
+function getSettingValues(db: DatabaseSync, keys: readonly string[]): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (keys.length === 0) return out;
+  const placeholders = keys.map(() => '?').join(', ');
+  const rows = db
+    .prepare(`SELECT key, value FROM library_settings WHERE key IN (${placeholders})`)
+    .all(...keys) as Array<{ key: string; value: string }>;
+  for (const row of rows) {
+    out[row.key] = row.value || '';
+  }
+  return out;
+}
+
 function setSettingValue(db: DatabaseSync, key: string, value: string, updatedBy = 'sheets-sync') {
   db.prepare(
     `INSERT INTO library_settings (key, value, updated_at, updated_by)
@@ -1344,6 +1373,40 @@ function setSettingValue(db: DatabaseSync, key: string, value: string, updatedBy
   ) {
     statusDirtyCheckCache.delete(db);
   }
+}
+
+function setSettingValuesBatch(
+  db: DatabaseSync,
+  entries: ReadonlyArray<readonly [string, string]>,
+  updatedBy = 'sheets-sync'
+) {
+  if (entries.length === 0) return;
+  if (entries.length === 1) {
+    setSettingValue(db, entries[0][0], entries[0][1], updatedBy);
+    return;
+  }
+  withImmediateTransaction(db, () => {
+    const stmt = db.prepare(
+      `INSERT INTO library_settings (key, value, updated_at, updated_by)
+       VALUES (?, ?, datetime('now'), ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now'), updated_by = excluded.updated_by`
+    );
+    let invalidateStatus = false;
+    for (const [key, value] of entries) {
+      stmt.run(key, value, updatedBy);
+      if (
+        key === 'google_sheets_dirty' ||
+        key === 'google_sheets_last_hash' ||
+        key === 'google_sheets_last_sync_at' ||
+        key === 'google_sheets_pull_seq'
+      ) {
+        invalidateStatus = true;
+      }
+    }
+    if (invalidateStatus) {
+      statusDirtyCheckCache.delete(db);
+    }
+  });
 }
 
 export function getOrCreateAppsScriptSyncToken(db: DatabaseSync): string {
@@ -1375,7 +1438,7 @@ export function generateAppsScriptCode(syncToken: string, appUrl = ''): string {
 var SIPUS_SYNC_TOKEN = '${safeToken}';
 var SIPUS_APP_URL = '${safeAppUrl}';
 var SIPUS_AUTO_SYNC_DEFAULT = '1';
-var SIPUS_SCHEMA_VERSION = '2026.12-GAS3';
+var SIPUS_SCHEMA_VERSION = '2026.12-GAS4';
 var SIPUS_TAB_NAMES = [
   'Judul_Koleksi',
   'Eksemplar',
@@ -1402,17 +1465,29 @@ function isLoopbackAppUrl_(url) {
   return /^https?:\\/\\/(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1\\])(:\\d+)?(\\/|$)/i.test(u);
 }
 
-function getSipusConfig_() {
-  var props = PropertiesService.getScriptProperties();
-  var storedUrl = (props.getProperty('SIPUS_APP_URL') || SIPUS_APP_URL || '').replace(/\\/+$/, '');
+function normalizePublicAppUrl_(url) {
+  var cleaned = String(url || '').trim().replace(/\\/+$/, '');
+  if (cleaned && /^https?:\\/\\//i.test(cleaned) && !isLoopbackAppUrl_(cleaned)) {
+    return cleaned;
+  }
+  return '';
+}
+
+function getSipusConfigFromProps_(allProps) {
+  var map = allProps || {};
+  var storedUrl = (map['SIPUS_APP_URL'] || SIPUS_APP_URL || '').replace(/\\/+$/, '');
   if (isLoopbackAppUrl_(storedUrl) && SIPUS_APP_URL && !isLoopbackAppUrl_(SIPUS_APP_URL)) {
     storedUrl = SIPUS_APP_URL.replace(/\\/+$/, '');
   }
   return {
-    token: props.getProperty('SIPUS_SYNC_TOKEN') || SIPUS_SYNC_TOKEN,
+    token: map['SIPUS_SYNC_TOKEN'] || SIPUS_SYNC_TOKEN,
     appUrl: storedUrl,
-    autoSyncOnChange: (props.getProperty('SIPUS_AUTO_SYNC_ON_CHANGE') || SIPUS_AUTO_SYNC_DEFAULT) !== '0'
+    autoSyncOnChange: (map['SIPUS_AUTO_SYNC_ON_CHANGE'] || SIPUS_AUTO_SYNC_DEFAULT) !== '0'
   };
+}
+
+function getSipusConfig_() {
+  return getSipusConfigFromProps_(PropertiesService.getScriptProperties().getProperties());
 }
 
 function isAutoSyncOnChangeEnabled_() {
@@ -1420,17 +1495,24 @@ function isAutoSyncOnChangeEnabled_() {
 }
 
 function saveSipusAppUrl_(url) {
-  var cleaned = String(url || '').trim().replace(/\\/+$/, '');
-  if (cleaned && /^https?:\\/\\//i.test(cleaned) && !isLoopbackAppUrl_(cleaned)) {
-    PropertiesService.getScriptProperties().setProperty('SIPUS_APP_URL', cleaned);
+  var cleaned = normalizePublicAppUrl_(url);
+  if (!cleaned) return;
+  var props = PropertiesService.getScriptProperties();
+  if (props.getProperty('SIPUS_APP_URL') !== cleaned) {
+    props.setProperty('SIPUS_APP_URL', cleaned);
   }
 }
 
-function checkSipusAuth_(token) {
-  var cfg = getSipusConfig_();
+function checkSipusAuthWithProps_(token, allProps) {
+  var cfg = getSipusConfigFromProps_(allProps);
   if (cfg.token && String(token || '') !== cfg.token) {
     throw new Error('Token sinkronisasi SIPUS tidak cocok.');
   }
+  return cfg;
+}
+
+function checkSipusAuth_(token) {
+  return checkSipusAuthWithProps_(token, PropertiesService.getScriptProperties().getProperties());
 }
 
 function jsonOut_(obj) {
@@ -1567,20 +1649,55 @@ function trimTrailingEmptyRows_(rows) {
   return end === rows.length ? rows : rows.slice(0, end);
 }
 
-function readAllSipusTabs_(tabs, knownRawHashes) {
+function createSheetLookupCache_(ss, preloadAll) {
+  var cache = { byName: {}, byLower: null };
+  if (preloadAll) {
+    var allSheets = ss.getSheets();
+    cache.byLower = {};
+    for (var i = 0; i < allSheets.length; i++) {
+      var sName = allSheets[i].getName();
+      cache.byName[sName] = allSheets[i];
+      cache.byLower[sName.toLowerCase()] = allSheets[i];
+    }
+  }
+  return cache;
+}
+
+function findSheetCaseInsensitive_(ss, name, cache) {
+  if (Object.prototype.hasOwnProperty.call(cache.byName, name)) {
+    return cache.byName[name];
+  }
+  var lower = String(name || '').toLowerCase();
+  if (cache.byLower !== null) {
+    return cache.byLower[lower] || null;
+  }
+  var direct = ss.getSheetByName(name);
+  if (direct) {
+    cache.byName[name] = direct;
+    return direct;
+  }
+  var allSheets = ss.getSheets();
+  cache.byLower = {};
+  for (var i = 0; i < allSheets.length; i++) {
+    var sName = allSheets[i].getName();
+    cache.byName[sName] = allSheets[i];
+    cache.byLower[sName.toLowerCase()] = allSheets[i];
+  }
+  return cache.byLower[lower] || null;
+}
+
+function readAllSipusTabs_(tabs, knownRawHashes, allProps, skipMeta) {
   return withSpreadsheetRetry_(function() {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var allSheets = ss.getSheets();
-    var sheetsByLower = {};
-    for (var sIdx = 0; sIdx < allSheets.length; sIdx++) {
-      sheetsByLower[allSheets[sIdx].getName().toLowerCase()] = allSheets[sIdx];
-    }
-    var sheetList = tabs && tabs.length ? tabs : allSheets.map(function(s) { return s.getName(); });
+    var hasExplicitTabs = tabs && tabs.length > 0;
+    var sheetCache = createSheetLookupCache_(ss, !hasExplicitTabs || tabs.length > 6);
+    var sheetList = hasExplicitTabs
+      ? tabs
+      : Object.keys(sheetCache.byName);
     var hasKnown = knownRawHashes && typeof knownRawHashes === 'object';
     var valueRanges = sheetList.map(function(name) {
-      var sh = sheetsByLower[String(name).toLowerCase()];
+      var sh = findSheetCaseInsensitive_(ss, name, sheetCache);
       if (!sh) return { range: name + '!A:ZZ', values: [] };
-      // getDataRange().getDisplayValues() membaca isi tab dalam 1 panggilan API (jauh lebih cepat)
       var clean = trimTrailingEmptyRows_(sh.getDataRange().getDisplayValues());
       if (clean.length === 1 && clean[0].length === 1 && clean[0][0] === '') {
         clean = [];
@@ -1594,59 +1711,64 @@ function readAllSipusTabs_(tabs, knownRawHashes) {
       }
       return { range: name + '!A:ZZ', values: clean };
     });
-    var triggerCheck = ensureSipusAutoTriggers_(false);
-    return {
+    var propsMap = allProps || PropertiesService.getScriptProperties().getProperties();
+    var cfg = getSipusConfigFromProps_(propsMap);
+    var triggersInstalled = propsMap['SIPUS_TRIGGERS_INSTALLED'] === '1'
+      ? true
+      : ensureSipusAutoTriggers_(false).installed;
+    var res = {
       ok: true,
       schemaVersion: SIPUS_SCHEMA_VERSION,
-      spreadsheetId: ss.getId(),
-      spreadsheetUrl: ss.getUrl(),
-      title: ss.getName(),
-      autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
-      triggersInstalled: triggerCheck.installed,
+      autoSyncOnChange: cfg.autoSyncOnChange,
+      triggersInstalled: triggersInstalled,
       valueRanges: valueRanges
     };
+    if (!skipMeta) {
+      res.spreadsheetId = ss.getId();
+      res.spreadsheetUrl = ss.getUrl();
+      res.title = ss.getName();
+    }
+    return res;
   });
 }
 
-function writeSipusPayloadToSheet_(payload) {
+function writeSipusPayloadToSheet_(payload, existingProps, existingAllProps, pendingPropUpdates) {
   return withSpreadsheetRetry_(function() {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var allSheets = ss.getSheets();
-    var sheetsByName = {};
-    for (var sIdx = 0; sIdx < allSheets.length; sIdx++) {
-      sheetsByName[allSheets[sIdx].getName()] = allSheets[sIdx];
-    }
+    var data = payload.data || {};
+    var tabNames = Object.keys(data);
+    var sheetCache = createSheetLookupCache_(ss, tabNames.length > 6);
     var cache = CacheService.getScriptCache();
-    var props = PropertiesService.getScriptProperties();
-    var allProps = props.getProperties();
-    var propUpdates = {};
-    var hasPropUpdates = false;
+    var props = existingProps || PropertiesService.getScriptProperties();
+    var allProps = existingAllProps || props.getProperties();
+    var cfg = getSipusConfigFromProps_(allProps);
+    var propUpdates = pendingPropUpdates ? Object.assign({}, pendingPropUpdates) : {};
+    var hasPropUpdates = Object.keys(propUpdates).length > 0;
     cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
     propUpdates['SIPUS_LAST_INTERNAL_WRITE_MS'] = String(Date.now());
     hasPropUpdates = true;
-    if (payload.enableAutoSyncOnChange === true) {
+    if (payload.enableAutoSyncOnChange === true && allProps['SIPUS_AUTO_SYNC_ON_CHANGE'] !== '1') {
       propUpdates['SIPUS_AUTO_SYNC_ON_CHANGE'] = '1';
     }
     try {
       if (payload.appUrl) {
-        var cleanedUrl = String(payload.appUrl || '').trim().replace(/\\/+$/, '');
-        if (cleanedUrl && /^https?:\\/\\//i.test(cleanedUrl) && !isLoopbackAppUrl_(cleanedUrl)) {
-          if (allProps['SIPUS_APP_URL'] !== cleanedUrl) {
-            propUpdates['SIPUS_APP_URL'] = cleanedUrl;
-          }
+        var cleanedUrl = normalizePublicAppUrl_(payload.appUrl);
+        if (cleanedUrl && allProps['SIPUS_APP_URL'] !== cleanedUrl) {
+          propUpdates['SIPUS_APP_URL'] = cleanedUrl;
         }
       }
-      var data = payload.data || {};
-      var tabNames = Object.keys(data);
 
       for (var i = 0; i < tabNames.length; i++) {
         var name = tabNames[i];
         var rows = data[name] || [];
-        var sh = sheetsByName[name];
+        var sh = findSheetCaseInsensitive_(ss, name, sheetCache);
         var isNewSheet = false;
         if (!sh) {
           sh = ss.insertSheet(name);
-          sheetsByName[name] = sh;
+          sheetCache.byName[name] = sh;
+          if (sheetCache.byLower !== null) {
+            sheetCache.byLower[String(name).toLowerCase()] = sh;
+          }
           isNewSheet = true;
         }
 
@@ -1713,7 +1835,7 @@ function writeSipusPayloadToSheet_(payload) {
       var newRawHashes = {};
       for (var k = 0; k < tabNames.length; k++) {
         var tName = tabNames[k];
-        var tSheet = sheetsByName[tName];
+        var tSheet = findSheetCaseInsensitive_(ss, tName, sheetCache);
         if (tSheet) {
           var tClean = trimTrailingEmptyRows_(tSheet.getDataRange().getDisplayValues());
           if (tClean.length === 1 && tClean[0].length === 1 && tClean[0][0] === '') {
@@ -1722,15 +1844,17 @@ function writeSipusPayloadToSheet_(payload) {
           newRawHashes[tName] = computeRawMatrixSha256_(tClean);
         }
       }
-      var triggerCheck = ensureSipusAutoTriggers_(false);
+      var triggersOk = allProps['SIPUS_TRIGGERS_INSTALLED'] === '1'
+        ? true
+        : ensureSipusAutoTriggers_(false).installed;
       return {
         ok: true,
         schemaVersion: SIPUS_SCHEMA_VERSION,
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
         title: ss.getName(),
-        autoSyncOnChange: payload.enableAutoSyncOnChange === true ? true : isAutoSyncOnChangeEnabled_(),
-        triggersInstalled: triggerCheck.installed,
+        autoSyncOnChange: payload.enableAutoSyncOnChange === true ? true : cfg.autoSyncOnChange,
+        triggersInstalled: triggersOk,
         newRawHashes: newRawHashes,
         syncedAt: new Date().toISOString()
       };
@@ -1739,43 +1863,318 @@ function writeSipusPayloadToSheet_(payload) {
       if (hasPropUpdates) {
         props.setProperties(propUpdates, false);
       }
-      cache.put('SIPUS_INTERNAL_WRITE', '1', 2);
+      cache.put('SIPUS_INTERNAL_WRITE', '1', 3);
     }
   });
 }
 
-function smartPushSipusPayload_(payload) {
-  var check = readAllSipusTabs_(payload.tabs || SIPUS_TAB_NAMES, payload.knownRawHashes || {});
-  var ranges = check.valueRanges || [];
-  var allUnchanged = ranges.length > 0;
-  for (var i = 0; i < ranges.length; i++) {
-    if (ranges[i].unchanged !== true) {
-      allUnchanged = false;
-      break;
+function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendingPropUpdates) {
+  return withSpreadsheetRetry_(function() {
+    var props = existingProps || PropertiesService.getScriptProperties();
+    var allProps = existingAllProps || props.getProperties();
+    var cfg = getSipusConfigFromProps_(allProps);
+    var propUpdates = pendingPropUpdates ? Object.assign({}, pendingPropUpdates) : {};
+    var hasPropUpdates = Object.keys(propUpdates).length > 0;
+    var checkTabs = payload.tabs && payload.tabs.length ? payload.tabs : SIPUS_TAB_NAMES;
+    var known = payload.knownRawHashes && typeof payload.knownRawHashes === 'object' ? payload.knownRawHashes : {};
+    var data = payload.data && typeof payload.data === 'object' ? payload.data : {};
+    var patches = payload.patches && typeof payload.patches === 'object' ? payload.patches : {};
+    var patchNames = Object.keys(patches);
+    var dataNames = Object.keys(data);
+    var skipMeta = payload.skipMeta === true;
+
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetCache = createSheetLookupCache_(ss, checkTabs.length > 6);
+    var cleanByTab = {};
+    var sheetByTab = {};
+    var rawHashByTab = {};
+    var ranges = [];
+    var allUnchanged = checkTabs.length > 0;
+
+    for (var i = 0; i < checkTabs.length; i++) {
+      var name = checkTabs[i];
+      var sh = findSheetCaseInsensitive_(ss, name, sheetCache);
+      sheetByTab[name] = sh;
+      if (!sh) {
+        cleanByTab[name] = [];
+        rawHashByTab[name] = '';
+        allUnchanged = false;
+        ranges.push({ range: name + '!A:ZZ', values: [] });
+        continue;
+      }
+      var clean = trimTrailingEmptyRows_(sh.getDataRange().getDisplayValues());
+      if (clean.length === 1 && clean[0].length === 1 && clean[0][0] === '') {
+        clean = [];
+      }
+      cleanByTab[name] = clean;
+      var rawHash = computeRawMatrixSha256_(clean);
+      rawHashByTab[name] = rawHash;
+      if (known[name] && known[name] === rawHash) {
+        ranges.push({ range: name + '!A:ZZ', unchanged: true, rawHash: rawHash });
+      } else {
+        allUnchanged = false;
+        ranges.push({ range: name + '!A:ZZ', values: clean, rawHash: rawHash });
+      }
     }
-  }
-  if (!allUnchanged) {
-    return {
-      ok: true,
-      mode: 'conflict_pull',
-      schemaVersion: SIPUS_SCHEMA_VERSION,
-      spreadsheetId: check.spreadsheetId,
-      spreadsheetUrl: check.spreadsheetUrl,
-      title: check.title,
-      autoSyncOnChange: check.autoSyncOnChange,
-      triggersInstalled: check.triggersInstalled,
-      valueRanges: ranges
-    };
-  }
-  var writeRes = writeSipusPayloadToSheet_(payload);
-  writeRes.mode = 'pushed';
-  return writeRes;
+
+    if (allUnchanged && patchNames.length > 0) {
+      for (var pIdx = 0; pIdx < patchNames.length; pIdx++) {
+        var pName = patchNames[pIdx];
+        var p = patches[pName];
+        var pSh = sheetByTab[pName] || findSheetCaseInsensitive_(ss, pName, sheetCache);
+        var pClean = cleanByTab[pName];
+        var validPatch = Boolean(
+          p &&
+          pSh &&
+          Array.isArray(pClean) &&
+          pClean.length > 0 &&
+          pClean.length === p.prevRows &&
+          pClean[0].length === p.totalCols &&
+          Array.isArray(p.ranges)
+        );
+        if (!validPatch) {
+          allUnchanged = false;
+          var replaced = false;
+          var fallbackClean = Array.isArray(pClean)
+            ? pClean
+            : (pSh ? trimTrailingEmptyRows_(pSh.getDataRange().getDisplayValues()) : []);
+          var fallbackHash = computeRawMatrixSha256_(fallbackClean);
+          for (var rIdx = 0; rIdx < ranges.length; rIdx++) {
+            if (ranges[rIdx].range === pName + '!A:ZZ') {
+              ranges[rIdx] = { range: pName + '!A:ZZ', values: fallbackClean, rawHash: fallbackHash };
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced) {
+            ranges.push({ range: pName + '!A:ZZ', values: fallbackClean, rawHash: fallbackHash });
+          }
+        }
+      }
+    }
+
+    var triggersOk = allProps['SIPUS_TRIGGERS_INSTALLED'] === '1'
+      ? true
+      : ensureSipusAutoTriggers_(false).installed;
+
+    if (!allUnchanged) {
+      if (hasPropUpdates) {
+        props.setProperties(propUpdates, false);
+      }
+      var conflictRes = {
+        ok: true,
+        mode: 'conflict_pull',
+        schemaVersion: SIPUS_SCHEMA_VERSION,
+        autoSyncOnChange: cfg.autoSyncOnChange,
+        triggersInstalled: triggersOk,
+        valueRanges: ranges
+      };
+      if (!skipMeta) {
+        conflictRes.spreadsheetId = ss.getId();
+        conflictRes.spreadsheetUrl = ss.getUrl();
+        conflictRes.title = ss.getName();
+      }
+      return conflictRes;
+    }
+
+    var cache = CacheService.getScriptCache();
+    cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
+    if (payload.enableAutoSyncOnChange === true && allProps['SIPUS_AUTO_SYNC_ON_CHANGE'] !== '1') {
+      propUpdates['SIPUS_AUTO_SYNC_ON_CHANGE'] = '1';
+      hasPropUpdates = true;
+    }
+    var newRawHashes = {};
+
+    try {
+      // 1) Row-level patches (write only changed/appended rows)
+      for (var pi = 0; pi < patchNames.length; pi++) {
+        var ptName = patchNames[pi];
+        var patch = patches[ptName];
+        var ptSheet = sheetByTab[ptName] || findSheetCaseInsensitive_(ss, ptName, sheetCache);
+        var ptClean = cleanByTab[ptName];
+        var maxCols = patch.totalCols;
+        var nextMatrix = ptClean.slice(0);
+
+        for (var ci = 0; ci < patch.ranges.length; ci++) {
+          var chunk = patch.ranges[ci];
+          var startRow = Number(chunk.startRow);
+          var chunkRows = chunk.rows || [];
+          if (!chunkRows.length || startRow < 1) continue;
+          var formattedChunk = [];
+          for (var ri = 0; ri < chunkRows.length; ri++) {
+            var srcRow = chunkRows[ri] || [];
+            var dstRow = [];
+            for (var col = 0; col < maxCols; col++) {
+              var cv = srcRow[col];
+              dstRow.push(cv === null || cv === undefined ? '' : String(cv));
+            }
+            formattedChunk.push(dstRow);
+            nextMatrix[startRow - 1 + ri] = dstRow;
+          }
+          ptSheet
+            .getRange(startRow, 1, formattedChunk.length, maxCols)
+            .setNumberFormat('@')
+            .setValues(formattedChunk);
+        }
+
+        if (patch.totalRows < ptClean.length) {
+          ptSheet
+            .getRange(patch.totalRows + 1, 1, ptClean.length - patch.totalRows, maxCols)
+            .clearContent();
+          nextMatrix = nextMatrix.slice(0, patch.totalRows);
+        }
+
+        var ptHeaders = nextMatrix[0] || [];
+        var ptHdrKey = 'SIPUS_HDR_' + ptName;
+        var ptVrowsKey = 'SIPUS_VROWS_' + ptName;
+        var ptCurHdr = ptHeaders.join('|');
+        var ptPrevHdr = allProps[ptHdrKey] || '';
+        var ptPrevVrows = Number(allProps[ptVrowsKey] || '0') || 0;
+        var ptHdrChanged = ptPrevHdr !== ptCurHdr;
+        var ptNewVrows = applySipusTabFormatting_(
+          ptSheet,
+          ptName,
+          ptHeaders,
+          Math.max(0, nextMatrix.length - 1),
+          ptHdrChanged,
+          ptPrevVrows
+        );
+        if (ptHdrChanged) {
+          propUpdates[ptHdrKey] = ptCurHdr;
+          hasPropUpdates = true;
+        }
+        if (ptNewVrows !== ptPrevVrows) {
+          propUpdates[ptVrowsKey] = String(ptNewVrows);
+          hasPropUpdates = true;
+        }
+
+        var ptTrimmed = trimTrailingEmptyRows_(nextMatrix);
+        if (ptTrimmed.length === 1 && ptTrimmed[0].length === 1 && ptTrimmed[0][0] === '') {
+          ptTrimmed = [];
+        }
+        newRawHashes[ptName] = computeRawMatrixSha256_(ptTrimmed);
+      }
+
+      // 2) Full-tab writes for any tab not represented as a patch
+      for (var di = 0; di < dataNames.length; di++) {
+        var dName = dataNames[di];
+        if (Object.prototype.hasOwnProperty.call(patches, dName)) continue;
+        var dRows = data[dName] || [];
+        var dSheet = sheetByTab[dName] || findSheetCaseInsensitive_(ss, dName, sheetCache);
+        var isNewSheet = false;
+        if (!dSheet) {
+          dSheet = ss.insertSheet(dName);
+          sheetCache.byName[dName] = dSheet;
+          if (sheetCache.byLower !== null) {
+            sheetCache.byLower[String(dName).toLowerCase()] = dSheet;
+          }
+          isNewSheet = true;
+        }
+
+        if (dRows.length === 0 || !dRows[0] || dRows[0].length === 0) {
+          dSheet.clearContents();
+          newRawHashes[dName] = computeRawMatrixSha256_([]);
+          continue;
+        }
+
+        var dMaxCols = dRows[0].length;
+        var dHeaders = dRows[0].map(function(h) { return String(h === null || h === undefined ? '' : h); });
+        var dHdrKey = 'SIPUS_HDR_' + dName;
+        var dVrowsKey = 'SIPUS_VROWS_' + dName;
+        var dPrevHdr = allProps[dHdrKey] || '';
+        var dPrevVrows = Number(allProps[dVrowsKey] || '0') || 0;
+        var dCurHdr = dHeaders.join('|');
+        var dHdrChanged = isNewSheet || dPrevHdr !== dCurHdr;
+
+        var dFormatted = dRows.map(function(r) {
+          var out = [];
+          for (var c = 0; c < dMaxCols; c++) {
+            var v = r[c];
+            out.push(v === null || v === undefined ? '' : String(v));
+          }
+          return out;
+        });
+
+        var hasCachedClean = !isNewSheet && Array.isArray(cleanByTab[dName]);
+        var prevLastRow = isNewSheet
+          ? 0
+          : (hasCachedClean ? cleanByTab[dName].length : dSheet.getLastRow());
+        var prevLastCol = isNewSheet
+          ? 0
+          : (hasCachedClean ? (cleanByTab[dName].length > 0 ? cleanByTab[dName][0].length : 0) : dSheet.getLastColumn());
+
+        if (prevLastRow > dFormatted.length) {
+          dSheet.getRange(dFormatted.length + 1, 1, prevLastRow - dFormatted.length, Math.max(prevLastCol, dMaxCols)).clearContent();
+        }
+        if (prevLastCol > dMaxCols && prevLastRow > 0) {
+          dSheet.getRange(1, dMaxCols + 1, prevLastRow, prevLastCol - dMaxCols).clearContent();
+        }
+
+        var dRng = dSheet.getRange(1, 1, dFormatted.length, dMaxCols);
+        if (isNewSheet || dHdrChanged) {
+          dRng.setNumberFormat('@');
+        } else if (dFormatted.length > prevLastRow) {
+          dSheet.getRange(prevLastRow + 1, 1, dFormatted.length - prevLastRow, dMaxCols).setNumberFormat('@');
+        }
+        dRng.setValues(dFormatted);
+
+        var dNewVrows = applySipusTabFormatting_(
+          dSheet,
+          dName,
+          dHeaders,
+          Math.max(0, dFormatted.length - 1),
+          dHdrChanged,
+          dPrevVrows
+        );
+        if (dHdrChanged) {
+          propUpdates[dHdrKey] = dCurHdr;
+          hasPropUpdates = true;
+        }
+        if (dNewVrows !== dPrevVrows) {
+          propUpdates[dVrowsKey] = String(dNewVrows);
+          hasPropUpdates = true;
+        }
+
+        var dTrimmed = trimTrailingEmptyRows_(dFormatted);
+        if (dTrimmed.length === 1 && dTrimmed[0].length === 1 && dTrimmed[0][0] === '') {
+          dTrimmed = [];
+        }
+        newRawHashes[dName] = computeRawMatrixSha256_(dTrimmed);
+      }
+
+      // Skip explicit SpreadsheetApp.flush() and read-back getDisplayValues() on smart_push;
+      // Apps Script flushes automatically on return, and next sync self-heals if display format differs.
+      var okRes = {
+        ok: true,
+        mode: 'pushed',
+        schemaVersion: SIPUS_SCHEMA_VERSION,
+        autoSyncOnChange: payload.enableAutoSyncOnChange === true ? true : cfg.autoSyncOnChange,
+        triggersInstalled: triggersOk,
+        newRawHashes: newRawHashes,
+        syncedAt: new Date().toISOString()
+      };
+      if (!skipMeta) {
+        okRes.spreadsheetId = ss.getId();
+        okRes.spreadsheetUrl = ss.getUrl();
+        okRes.title = ss.getName();
+      }
+      return okRes;
+    } finally {
+      cache.put('SIPUS_INTERNAL_WRITE', '1', 4);
+      if (hasPropUpdates) {
+        propUpdates['SIPUS_LAST_INTERNAL_WRITE_MS'] = String(Date.now());
+        props.setProperties(propUpdates, false);
+      }
+    }
+  });
 }
 
 function doGet(e) {
   try {
     var p = (e && e.parameter) || {};
-    checkSipusAuth_(p.token || '');
+    var props = PropertiesService.getScriptProperties();
+    var allProps = props.getProperties();
+    var cfg = checkSipusAuthWithProps_(p.token || '', allProps);
     var action = String(p.action || 'pull').toLowerCase();
     if (action === 'ping' || action === 'status') {
       var ss = SpreadsheetApp.getActiveSpreadsheet();
@@ -1786,13 +2185,13 @@ function doGet(e) {
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
         title: ss.getName(),
-        appUrl: getSipusConfig_().appUrl,
-        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        appUrl: cfg.appUrl,
+        autoSyncOnChange: cfg.autoSyncOnChange,
         triggersInstalled: trig.installed
       });
     }
     var tabs = String(p.tabs || '').split(',').map(function(s) { return s.trim(); }).filter(Boolean);
-    return jsonOut_(readAllSipusTabs_(tabs, null));
+    return jsonOut_(readAllSipusTabs_(tabs, null, allProps, false));
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
   }
@@ -1803,40 +2202,62 @@ function doPost(e) {
   lock.waitLock(12000);
   try {
     var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
-    checkSipusAuth_(payload.token || '');
+    var props = PropertiesService.getScriptProperties();
+    var allProps = props.getProperties();
+    var cfg = checkSipusAuthWithProps_(payload.token || '', allProps);
+    var pendingPropUpdates = {};
     if (payload.appUrl) {
-      saveSipusAppUrl_(payload.appUrl);
+      var cleanedUrl = normalizePublicAppUrl_(payload.appUrl);
+      if (cleanedUrl && allProps['SIPUS_APP_URL'] !== cleanedUrl) {
+        pendingPropUpdates['SIPUS_APP_URL'] = cleanedUrl;
+        allProps['SIPUS_APP_URL'] = cleanedUrl;
+        cfg.appUrl = cleanedUrl;
+      }
+    }
+    if (payload.action === 'smart_push') {
+      return jsonOut_(smartPushSipusPayload_(payload, props, allProps, pendingPropUpdates));
+    }
+    if (payload.action === 'pull') {
+      if (Object.keys(pendingPropUpdates).length > 0) {
+        props.setProperties(pendingPropUpdates, false);
+      }
+      return jsonOut_(readAllSipusTabs_(payload.tabs || [], payload.knownRawHashes || null, allProps, payload.skipMeta === true));
     }
     if (payload.action === 'set_auto_sync') {
-      var props = PropertiesService.getScriptProperties();
-      props.setProperty('SIPUS_AUTO_SYNC_ON_CHANGE', payload.enabled === false ? '0' : '1');
+      var nextVal = payload.enabled === false ? '0' : '1';
+      if (allProps['SIPUS_AUTO_SYNC_ON_CHANGE'] !== nextVal) {
+        pendingPropUpdates['SIPUS_AUTO_SYNC_ON_CHANGE'] = nextVal;
+      }
+      if (Object.keys(pendingPropUpdates).length > 0) {
+        props.setProperties(pendingPropUpdates, false);
+      }
       var trigSet = payload.enabled === false
-        ? { installed: props.getProperty('SIPUS_TRIGGERS_INSTALLED') === '1' }
+        ? { installed: allProps['SIPUS_TRIGGERS_INSTALLED'] === '1' }
         : ensureSipusAutoTriggers_(false);
       return jsonOut_({
         ok: true,
         schemaVersion: SIPUS_SCHEMA_VERSION,
-        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        autoSyncOnChange: nextVal !== '0',
         triggersInstalled: trigSet.installed
       });
     }
     if (payload.action === 'install_triggers') {
+      if (Object.keys(pendingPropUpdates).length > 0) {
+        props.setProperties(pendingPropUpdates, false);
+      }
       var trigInstall = ensureSipusAutoTriggers_(true);
       return jsonOut_({
         ok: true,
         schemaVersion: SIPUS_SCHEMA_VERSION,
-        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        autoSyncOnChange: cfg.autoSyncOnChange,
         triggersInstalled: trigInstall.installed,
         triggerError: trigInstall.error || ''
       });
     }
-    if (payload.action === 'pull') {
-      return jsonOut_(readAllSipusTabs_(payload.tabs || [], payload.knownRawHashes || null));
-    }
-    if (payload.action === 'smart_push') {
-      return jsonOut_(smartPushSipusPayload_(payload));
-    }
     if (payload.action === 'ping') {
+      if (Object.keys(pendingPropUpdates).length > 0) {
+        props.setProperties(pendingPropUpdates, false);
+      }
       var ss = SpreadsheetApp.getActiveSpreadsheet();
       var trigPing = ensureSipusAutoTriggers_(Boolean(payload.ensureTriggers));
       return jsonOut_({
@@ -1845,12 +2266,12 @@ function doPost(e) {
         spreadsheetId: ss.getId(),
         spreadsheetUrl: ss.getUrl(),
         title: ss.getName(),
-        appUrl: getSipusConfig_().appUrl,
-        autoSyncOnChange: isAutoSyncOnChangeEnabled_(),
+        appUrl: cfg.appUrl,
+        autoSyncOnChange: cfg.autoSyncOnChange,
         triggersInstalled: trigPing.installed
       });
     }
-    return jsonOut_(writeSipusPayloadToSheet_(payload));
+    return jsonOut_(writeSipusPayloadToSheet_(payload, props, allProps, pendingPropUpdates));
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
@@ -2387,22 +2808,65 @@ export function setAutoSyncPauseState(
   return getSheetsIntegrationStatus(db);
 }
 
-export function getSheetsIntegrationStatus(db: DatabaseSync) {
-  const appsScriptUrl = getSettingValue(db, 'google_apps_script_url');
-  const spreadsheetId = getSettingValue(db, 'google_spreadsheet_id');
-  const spreadsheetUrl = getSettingValue(db, 'google_spreadsheet_url');
-  const spreadsheetTitle = getSettingValue(db, 'google_spreadsheet_title');
-  const prefMode = getSettingValue(db, 'sheets_sync_mode') as SyncMode | '';
-  const hasServiceAccount = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+export type SheetsDispatchState = {
+  connected: boolean;
+  mode: SyncMode;
+  requiresGoogleLogin: boolean;
+  autoSync: boolean;
+};
 
-  let mode: SyncMode = 'none';
-  if (appsScriptUrl && prefMode !== 'oauth') {
-    mode = 'apps_script';
-  } else if (spreadsheetId && hasServiceAccount && prefMode !== 'oauth') {
-    mode = 'service_account';
-  } else if (spreadsheetId) {
-    mode = 'oauth';
+function resolveSyncModeFromSettings(vals: Record<string, string>): SyncMode {
+  const appsScriptUrl = vals.google_apps_script_url || '';
+  const spreadsheetId = vals.google_spreadsheet_id || '';
+  const prefMode = (vals.sheets_sync_mode || '') as SyncMode | '';
+  const hasServiceAccount = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+  if (appsScriptUrl && prefMode !== 'oauth') return 'apps_script';
+  if (spreadsheetId && hasServiceAccount && prefMode !== 'oauth') return 'service_account';
+  if (spreadsheetId) return 'oauth';
+  return 'none';
+}
+
+export function getSheetsDispatchState(db: DatabaseSync): SheetsDispatchState {
+  const vals = getSettingValues(db, ['google_apps_script_url', 'google_spreadsheet_id', 'sheets_sync_mode']);
+  const mode = resolveSyncModeFromSettings(vals);
+  const connected = mode !== 'none';
+  if (!connected) {
+    return { connected: false, mode: 'none', requiresGoogleLogin: false, autoSync: false };
   }
+  const pauseState = resolveEffectiveAutoSyncPause(db);
+  if (pauseState.isTimedPause && pauseState.pausedUntil && !timedResumeTimers.has(db)) {
+    scheduleTimedAutoSyncResume(db, Date.parse(pauseState.pausedUntil), 'auto-resume');
+  }
+  if (pauseState.justExpired) {
+    void runAutoResumeAfterPauseOnce(db, mode, 'auto-resume');
+  }
+  return {
+    connected: true,
+    mode,
+    requiresGoogleLogin: mode === 'oauth',
+    autoSync: pauseState.autoSyncEnabled,
+  };
+}
+
+export function getSheetsIntegrationStatus(db: DatabaseSync) {
+  const vals = getSettingValues(db, [
+    'google_apps_script_url',
+    'google_spreadsheet_id',
+    'google_spreadsheet_url',
+    'google_spreadsheet_title',
+    'sheets_sync_mode',
+    'google_sheets_last_sync_at',
+    'google_sheets_last_error',
+    'google_sheets_pull_seq',
+    'google_apps_script_triggers_ok',
+    'google_apps_script_schema_version',
+  ]);
+  const appsScriptUrl = vals.google_apps_script_url || '';
+  const spreadsheetId = vals.google_spreadsheet_id || '';
+  const spreadsheetUrl = vals.google_spreadsheet_url || '';
+  const spreadsheetTitle = vals.google_spreadsheet_title || '';
+  const hasServiceAccount = Boolean(process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim());
+  const mode = resolveSyncModeFromSettings(vals);
 
   const connected = mode !== 'none';
   const requiresGoogleLogin = mode === 'oauth';
@@ -2425,12 +2889,14 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
   }
 
   const autoSync = connected ? pauseState.autoSyncEnabled : false;
-  const lastSyncAt = getSettingValue(db, 'google_sheets_last_sync_at');
-  const lastError = getSettingValue(db, 'google_sheets_last_error');
-  const pullSeq = Number(getSettingValue(db, 'google_sheets_pull_seq') || 0);
+  const lastSyncAt = vals.google_sheets_last_sync_at || '';
+  const lastError = vals.google_sheets_last_error || '';
+  const pullSeq = Number(vals.google_sheets_pull_seq || 0);
   const dirty = connected && getCachedPendingLocalChangesForStatus(db);
-  const triggersInstalled =
-    mode === 'apps_script' ? getSettingValue(db, 'google_apps_script_triggers_ok') === '1' : false;
+  const triggersInstalled = mode === 'apps_script' ? vals.google_apps_script_triggers_ok === '1' : false;
+  const appsScriptSchemaVersion = mode === 'apps_script' ? vals.google_apps_script_schema_version || '' : '';
+  const scriptUpdateAvailable =
+    mode === 'apps_script' && appsScriptSchemaVersion !== LATEST_APPS_SCRIPT_SCHEMA_VERSION;
 
   return {
     connected,
@@ -2438,6 +2904,9 @@ export function getSheetsIntegrationStatus(db: DatabaseSync) {
     requiresGoogleLogin,
     hasServiceAccount,
     appsScriptUrl,
+    appsScriptSchemaVersion,
+    latestAppsScriptSchemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
+    scriptUpdateAvailable,
     spreadsheetId,
     spreadsheetUrl,
     spreadsheetTitle,
@@ -2506,6 +2975,105 @@ function normalizeSheetMatrix(rows: unknown[][] | undefined): string[][] {
       return normalized;
     })
     .filter((row, idx) => idx === 0 || row.length > 0);
+}
+
+function areSheetMatricesEqual(a: unknown[][] | undefined, b: unknown[][] | undefined): boolean {
+  const na = normalizeSheetMatrix(a);
+  const nb = normalizeSheetMatrix(b);
+  if (na.length !== nb.length) return false;
+  for (let i = 0; i < na.length; i++) {
+    const ra = na[i];
+    const rb = nb[i];
+    if (ra.length !== rb.length) return false;
+    for (let j = 0; j < ra.length; j++) {
+      if (ra[j] !== rb[j]) return false;
+    }
+  }
+  return true;
+}
+
+type TabRowPatch = {
+  prevRows: number;
+  totalRows: number;
+  totalCols: number;
+  ranges: Array<{ startRow: number; rows: string[][] }>;
+};
+
+function buildTabRowPatch(
+  prevRawRows: unknown[][] | undefined,
+  nextRows: Array<Array<string | number>>
+): TabRowPatch | null {
+  if (!Array.isArray(prevRawRows) || prevRawRows.length === 0 || !Array.isArray(nextRows) || nextRows.length === 0) {
+    return null;
+  }
+  const header = nextRows[0];
+  if (!Array.isArray(header) || header.length === 0) return null;
+  const totalCols = header.length;
+  const prevRows = prevRawRows.length;
+  const totalRows = nextRows.length;
+  if (!Array.isArray(prevRawRows[0]) || prevRawRows[0].length !== totalCols) return null;
+
+  for (let c = 0; c < totalCols; c++) {
+    const a = prevRawRows[0][c] === null || prevRawRows[0][c] === undefined ? '' : String(prevRawRows[0][c]);
+    const b = header[c] === null || header[c] === undefined ? '' : String(header[c]);
+    if (a !== b) return null;
+  }
+
+  const maxChanged = Math.max(12, Math.floor(Math.max(prevRows, totalRows) * 0.25));
+  const maxRanges = 12;
+  const ranges: Array<{ startRow: number; rows: string[][] }> = [];
+  let changedCount = 0;
+  let currentStart = -1;
+  let currentRows: string[][] = [];
+
+  for (let r = 1; r < totalRows; r++) {
+    const nextRow = nextRows[r] || [];
+    const strRow: string[] = new Array(totalCols);
+    for (let c = 0; c < totalCols; c++) {
+      const v = nextRow[c];
+      strRow[c] = v === null || v === undefined ? '' : String(v);
+    }
+    let same = false;
+    if (r < prevRows) {
+      const prevRow = prevRawRows[r];
+      if (!Array.isArray(prevRow) || prevRow.length !== totalCols) return null;
+      same = true;
+      for (let c = 0; c < totalCols; c++) {
+        const pv = prevRow[c] === null || prevRow[c] === undefined ? '' : String(prevRow[c]);
+        if (pv !== strRow[c]) {
+          same = false;
+          break;
+        }
+      }
+    }
+    if (!same) {
+      changedCount++;
+      if (changedCount > maxChanged) return null;
+      if (currentStart === -1) {
+        currentStart = r + 1;
+        currentRows = [strRow];
+      } else {
+        currentRows.push(strRow);
+      }
+    } else if (currentStart !== -1) {
+      ranges.push({ startRow: currentStart, rows: currentRows });
+      if (ranges.length > maxRanges) return null;
+      currentStart = -1;
+      currentRows = [];
+    }
+  }
+  if (currentStart !== -1) {
+    ranges.push({ startRow: currentStart, rows: currentRows });
+    if (ranges.length > maxRanges) return null;
+  }
+  for (let r = totalRows; r < prevRows; r++) {
+    const prevRow = prevRawRows[r];
+    if (!Array.isArray(prevRow) || prevRow.length !== totalCols) return null;
+  }
+  if (ranges.length === 0 && totalRows === prevRows) {
+    return null;
+  }
+  return { prevRows, totalRows, totalCols, ranges };
 }
 
 function computeNormalizedSheetHashFromPayloads(payloads: SnapshotPayloads): string {
@@ -2581,12 +3149,12 @@ async function pushTargetUnlocked(
 
   let tabsToPush: SipusTabName[] = [...SIPUS_SHEET_TABS];
   let missingTabInSheet = false;
+  const sheetLookup = new Map<string, unknown[][]>();
   if (
     !options?.forceFull &&
     Array.isArray(options?.currentSheetValueRanges) &&
     options.currentSheetValueRanges.length > 0
   ) {
-    const sheetLookup = new Map<string, unknown[][]>();
     for (const vr of options.currentSheetValueRanges) {
       const tabKey = String(vr.range || '').split('!')[0].replace(/^'|'$/g, '').trim();
       if (tabKey) {
@@ -2602,10 +3170,7 @@ async function pushTargetUnlocked(
           changedTabs.push(tab);
           continue;
         }
-        if (
-          JSON.stringify(normalizeSheetMatrix(sheetRows)) !==
-          JSON.stringify(normalizeSheetMatrix(payloads[tab]))
-        ) {
+        if (!areSheetMatricesEqual(sheetRows, payloads[tab])) {
           changedTabs.push(tab);
         }
       }
@@ -2614,6 +3179,11 @@ async function pushTargetUnlocked(
   }
 
   let inlineEnabledAutoSync = false;
+  let pendingRawCacheUpdate: {
+    tabs: SipusTabName[];
+    partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>>;
+    newRawHashes: unknown;
+  } | null = null;
 
   try {
     if (tabsToPush.length > 0) {
@@ -2625,7 +3195,7 @@ async function pushTargetUnlocked(
         }
         const res = await appsScriptFetch(target.url, {
           action: 'push',
-          schemaVersion: '2026.12',
+          schemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
           token: target.token,
           ...(appUrl ? { appUrl } : {}),
           ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
@@ -2635,7 +3205,7 @@ async function pushTargetUnlocked(
         if (options?.enableAutoSyncOnChange && res.autoSyncOnChange === true) {
           inlineEnabledAutoSync = true;
         }
-        updateRawTabCacheAfterPush(db, tabsToPush, partialData, res.newRawHashes);
+        pendingRawCacheUpdate = { tabs: tabsToPush, partialData, newRawHashes: res.newRawHashes };
       } else {
         const lastVerified = verifiedTabsCache.get(target.spreadsheetId) || 0;
         if (missingTabInSheet || Date.now() - lastVerified > 10 * 60_000) {
@@ -2643,16 +3213,33 @@ async function pushTargetUnlocked(
           verifiedTabsCache.set(target.spreadsheetId, Date.now());
         }
 
-        await sheetsFetch(
-          `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchClear`,
-          target.accessToken,
-          {
-            method: 'POST',
-            body: JSON.stringify({
-              ranges: tabsToPush.map((t) => `${t}!A:Z`),
-            }),
-          }
-        );
+        const tabsToClear =
+          options?.forceFull || missingTabInSheet || sheetLookup.size === 0
+            ? tabsToPush
+            : tabsToPush.filter((tab) => {
+                const prevRows = sheetLookup.get(tab.toLowerCase());
+                if (!prevRows) return true;
+                const nextRows = payloads[tab] || [];
+                if (prevRows.length > nextRows.length) return true;
+                const nextCols = nextRows[0]?.length || 0;
+                for (let r = 0; r < prevRows.length; r++) {
+                  if (Array.isArray(prevRows[r]) && prevRows[r].length > nextCols) return true;
+                }
+                return false;
+              });
+
+        if (tabsToClear.length > 0) {
+          await sheetsFetch(
+            `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchClear`,
+            target.accessToken,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                ranges: tabsToClear.map((t) => `${t}!A:Z`),
+              }),
+            }
+          );
+        }
 
         const data = tabsToPush.map((tab) => ({
           range: `${tab}!A1`,
@@ -2678,20 +3265,32 @@ async function pushTargetUnlocked(
       verifiedTabsCache.delete(target.spreadsheetId);
     }
     const msg = err instanceof Error ? err.message : 'Gagal mengirim ke Google Sheets';
-    setSettingValue(db, 'google_sheets_last_error', msg.slice(0, 300));
-    setSettingValue(db, 'google_sheets_dirty', '1');
+    setSettingValuesBatch(db, [
+      ['google_sheets_last_error', msg.slice(0, 300)],
+      ['google_sheets_dirty', '1'],
+    ]);
     throw err;
   }
 
   const syncedAt = new Date().toISOString();
   const snapshotHash = computeSnapshotHash(payloads);
   const pushedValuesHash = computeNormalizedSheetHashFromPayloads(payloads);
-  setSettingValue(db, 'google_sheets_last_sync_at', syncedAt);
-  setSettingValue(db, 'google_sheets_last_hash', snapshotHash);
-  setSettingValue(db, 'google_sheets_last_pull_hash', pushedValuesHash);
-  setSettingValue(db, 'google_sheets_dirty', '0');
-  setSettingValue(db, 'google_sheets_last_error', '');
-  saveSyncedSnapshot(db, payloads);
+  withImmediateTransaction(db, () => {
+    if (pendingRawCacheUpdate) {
+      updateRawTabCacheAfterPush(
+        db,
+        pendingRawCacheUpdate.tabs,
+        pendingRawCacheUpdate.partialData,
+        pendingRawCacheUpdate.newRawHashes
+      );
+    }
+    setSettingValue(db, 'google_sheets_last_sync_at', syncedAt);
+    setSettingValue(db, 'google_sheets_last_hash', snapshotHash);
+    setSettingValue(db, 'google_sheets_last_pull_hash', pushedValuesHash);
+    setSettingValue(db, 'google_sheets_dirty', '0');
+    setSettingValue(db, 'google_sheets_last_error', '');
+    saveSyncedSnapshot(db, payloads);
+  });
 
   const rowCounts: Record<string, number> = {};
   for (const t of SIPUS_SHEET_TABS) {
@@ -2749,21 +3348,32 @@ function mapRowsToObjects(values: unknown[][] | undefined, expectedHeaders: stri
   return out;
 }
 
-const LATEST_APPS_SCRIPT_SCHEMA_VERSION = '2026.12-GAS3';
+const SMART_PUSH_SCHEMA_VERSIONS = new Set(['2026.12-GAS3', '2026.12-GAS4']);
+const LATEST_APPS_SCRIPT_SCHEMA_VERSION = '2026.12-GAS4';
 
 const CANONICAL_TAB_BY_LOWER = new Map<string, SipusTabName>(
   SIPUS_SHEET_TABS.map((t) => [t.toLowerCase(), t])
 );
 
 function applyAppsScriptMetadata(db: DatabaseSync, res: Record<string, any>) {
-  if (res.spreadsheetId) setSettingValue(db, 'google_spreadsheet_id', String(res.spreadsheetId), 'sheets-sync');
-  if (res.spreadsheetUrl) setSettingValue(db, 'google_spreadsheet_url', String(res.spreadsheetUrl), 'sheets-sync');
-  if (res.title) setSettingValue(db, 'google_spreadsheet_title', String(res.title), 'sheets-sync');
+  const candidates: Array<[string, string]> = [];
+  if (res.spreadsheetId) candidates.push(['google_spreadsheet_id', String(res.spreadsheetId)]);
+  if (res.spreadsheetUrl) candidates.push(['google_spreadsheet_url', String(res.spreadsheetUrl)]);
+  if (res.title) candidates.push(['google_spreadsheet_title', String(res.title)]);
   if (typeof res.triggersInstalled === 'boolean') {
-    setSettingValue(db, 'google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0', 'sheets-sync');
+    candidates.push(['google_apps_script_triggers_ok', res.triggersInstalled ? '1' : '0']);
   }
   if (res.schemaVersion) {
-    setSettingValue(db, 'google_apps_script_schema_version', String(res.schemaVersion), 'sheets-sync');
+    candidates.push(['google_apps_script_schema_version', String(res.schemaVersion)]);
+  }
+  if (candidates.length === 0) return;
+  const current = getSettingValues(
+    db,
+    candidates.map(([k]) => k)
+  );
+  const changed = candidates.filter(([k, v]) => (current[k] || '') !== v);
+  if (changed.length > 0) {
+    setSettingValuesBatch(db, changed, 'sheets-sync');
   }
 }
 
@@ -2839,15 +3449,17 @@ function hydrateAppsScriptValueRanges(
 async function fetchSheetBatchValues(
   db: DatabaseSync,
   target: SyncTarget,
-  options?: { bypassRawCache?: boolean }
+  options?: { bypassRawCache?: boolean; tabs?: SipusTabName[] }
 ): Promise<any> {
+  const requestedTabs =
+    Array.isArray(options?.tabs) && options.tabs.length > 0 ? options.tabs : [...SIPUS_SHEET_TABS];
   let batchRes: any;
   if (target.mode === 'apps_script') {
     const appUrl = getNonLoopbackPublicAppUrl(db);
     const rawCache = !options?.bypassRawCache ? loadRawTabCache(db) : null;
     const knownRawHashes: Record<string, string> = {};
     if (rawCache) {
-      for (const tab of SIPUS_SHEET_TABS) {
+      for (const tab of requestedTabs) {
         if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
           knownRawHashes[tab] = rawCache.hashes[tab];
         }
@@ -2857,7 +3469,7 @@ async function fetchSheetBatchValues(
       action: 'pull',
       token: target.token,
       ...(appUrl ? { appUrl } : {}),
-      tabs: [...SIPUS_SHEET_TABS],
+      tabs: requestedTabs,
       ...(Object.keys(knownRawHashes).length > 0 ? { knownRawHashes } : {}),
     });
     applyAppsScriptMetadata(db, batchRes);
@@ -2866,10 +3478,10 @@ async function fetchSheetBatchValues(
     const { missingCachedEntry } = hydrateAppsScriptValueRanges(db, batchRes, activeCache);
 
     if (missingCachedEntry && !options?.bypassRawCache) {
-      return fetchSheetBatchValues(db, target, { bypassRawCache: true });
+      return fetchSheetBatchValues(db, target, { bypassRawCache: true, tabs: requestedTabs });
     }
   } else {
-    const rangesParam = SIPUS_SHEET_TABS.map((t) => `ranges=${encodeURIComponent(`${t}!A:Z`)}`).join('&');
+    const rangesParam = requestedTabs.map((t) => `ranges=${encodeURIComponent(`${t}!A:Z`)}`).join('&');
     batchRes = await sheetsFetch(
       `https://sheets.googleapis.com/v4/spreadsheets/${target.spreadsheetId}/values:batchGet?${rangesParam}&valueRenderOption=UNFORMATTED_VALUE&dateTimeRenderOption=FORMATTED_STRING`,
       target.accessToken
@@ -5060,9 +5672,11 @@ async function pullTargetUnlocked(
         currentSheetValueRanges: valueRanges,
       }).catch(() => {});
     } else if (updatedCount > 0 || deletedCount > 0) {
-      setSettingValue(db, 'google_sheets_last_hash', computeSnapshotHash(postPullPayloads));
-      setSettingValue(db, 'google_sheets_dirty', '0');
-      saveSyncedSnapshot(db, postPullPayloads);
+      withImmediateTransaction(db, () => {
+        setSettingValue(db, 'google_sheets_last_hash', computeSnapshotHash(postPullPayloads));
+        setSettingValue(db, 'google_sheets_dirty', '0');
+        saveSyncedSnapshot(db, postPullPayloads);
+      });
     }
   }
 
@@ -5120,11 +5734,29 @@ export async function pullSheetsToDatabaseAuto(
   });
 }
 
+function mergeOmittedCachedValueRanges(
+  valueRanges: Array<{ range?: string; values?: unknown[][] }>,
+  rawCache: RawTabCache
+): Array<{ range?: string; values?: unknown[][] }> {
+  const presentLower = new Set<string>();
+  for (const vr of valueRanges) {
+    const tabKey = String(vr?.range || '').split('!')[0].replace(/^'|'$/g, '').trim();
+    if (tabKey) presentLower.add(tabKey.toLowerCase());
+  }
+  const merged = [...valueRanges];
+  for (const tab of SIPUS_SHEET_TABS) {
+    if (!presentLower.has(tab.toLowerCase()) && Array.isArray(rawCache.values[tab])) {
+      merged.push({ range: `${tab}!A:ZZ`, values: rawCache.values[tab] });
+    }
+  }
+  return merged;
+}
+
 async function runConflictSafeAutoSyncUnlocked(
   db: DatabaseSync,
   target: SyncTarget,
   actorUsername: string,
-  options?: { enableAutoSyncOnChange?: boolean }
+  options?: { enableAutoSyncOnChange?: boolean; changedTabsOnly?: boolean }
 ): Promise<{
   mode: 'push' | 'pull';
   pushed: boolean;
@@ -5135,6 +5767,7 @@ async function runConflictSafeAutoSyncUnlocked(
   syncedAt: string;
   inlineEnabledAutoSync?: boolean;
 }> {
+  const changedTabsOnly = Boolean(options?.changedTabsOnly);
   const localChangedPre = hasPendingLocalChanges(db);
   const baseSnapshotPre = loadSyncedSnapshot(db);
   const hasUpgradeNewTabsPre = Boolean(
@@ -5142,91 +5775,134 @@ async function runConflictSafeAutoSyncUnlocked(
   );
 
   let smartPullFallbackBatch: any = null;
-  if (
-    target.mode === 'apps_script' &&
-    localChangedPre &&
-    baseSnapshotPre &&
-    !hasUpgradeNewTabsPre &&
-    getSettingValue(db, 'google_apps_script_schema_version') === LATEST_APPS_SCRIPT_SCHEMA_VERSION
-  ) {
+  let partialPullBatch: any = null;
+
+  if (target.mode === 'apps_script' && localChangedPre && baseSnapshotPre && !hasUpgradeNewTabsPre) {
+    const metaVals = getSettingValues(db, [
+      'google_apps_script_schema_version',
+      'google_spreadsheet_id',
+      'google_spreadsheet_url',
+    ]);
+    const remoteSchemaVersion = metaVals.google_apps_script_schema_version || '';
+    const supportsSmartPush = SMART_PUSH_SCHEMA_VERSIONS.has(remoteSchemaVersion);
+    const supportsPatchesAndSkipMeta = remoteSchemaVersion === LATEST_APPS_SCRIPT_SCHEMA_VERSION;
     const rawCache = loadRawTabCache(db);
-    const knownRawHashes: Record<string, string> = {};
-    let allTabsCached = true;
-    for (const tab of SIPUS_SHEET_TABS) {
-      if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
-        knownRawHashes[tab] = rawCache.hashes[tab];
-      } else {
-        allTabsCached = false;
-        break;
-      }
-    }
+    const allValuesCached = SIPUS_SHEET_TABS.every((tab) => Array.isArray(rawCache.values[tab]));
 
-    if (allTabsCached) {
+    if ((supportsSmartPush && allValuesCached) || changedTabsOnly) {
       const currentLocalPayloads = buildExportPayloads(db);
-      const changedTabs: SipusTabName[] = [];
+      const changedOrUncachedTabs: SipusTabName[] = [];
       for (const tab of SIPUS_SHEET_TABS) {
-        if (
-          JSON.stringify(normalizeSheetMatrix(rawCache.values[tab])) !==
-          JSON.stringify(normalizeSheetMatrix(currentLocalPayloads[tab]))
-        ) {
-          changedTabs.push(tab);
+        if (!Array.isArray(rawCache.values[tab]) || !areSheetMatricesEqual(rawCache.values[tab], currentLocalPayloads[tab])) {
+          changedOrUncachedTabs.push(tab);
         }
       }
 
-      if (changedTabs.length > 0) {
-        const appUrl = getNonLoopbackPublicAppUrl(db);
-        const partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
-        for (const tab of changedTabs) {
-          partialData[tab] = currentLocalPayloads[tab];
-        }
-        const smartRes = await appsScriptFetch(target.url, {
-          action: 'smart_push',
-          schemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
-          token: target.token,
-          ...(appUrl ? { appUrl } : {}),
-          ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
-          tabs: [...SIPUS_SHEET_TABS],
-          knownRawHashes,
-          data: partialData,
-        });
-
-        applyAppsScriptMetadata(db, smartRes);
-
-        if (smartRes.mode === 'pushed') {
-          updateRawTabCacheAfterPush(db, changedTabs, partialData, smartRes.newRawHashes);
-          const syncedAt = String(smartRes.syncedAt || new Date().toISOString());
-          const snapshotHash = computeSnapshotHash(currentLocalPayloads);
-          const pushedValuesHash = computeNormalizedSheetHashFromPayloads(currentLocalPayloads);
-          setSettingValue(db, 'google_sheets_last_sync_at', syncedAt);
-          setSettingValue(db, 'google_sheets_last_hash', snapshotHash);
-          setSettingValue(db, 'google_sheets_last_pull_hash', pushedValuesHash);
-          setSettingValue(db, 'google_sheets_dirty', '0');
-          setSettingValue(db, 'google_sheets_last_error', '');
-          saveSyncedSnapshot(db, currentLocalPayloads);
-
-          return {
-            mode: 'push',
-            pushed: true,
-            changed: false,
-            updatedCount: 0,
-            insertedCount: 0,
-            deletedCount: 0,
-            syncedAt,
-            inlineEnabledAutoSync: Boolean(options?.enableAutoSyncOnChange && smartRes.autoSyncOnChange === true),
-          };
-        }
-
-        if (smartRes.mode === 'conflict_pull' && Array.isArray(smartRes.valueRanges)) {
-          const { missingCachedEntry } = hydrateAppsScriptValueRanges(db, smartRes, rawCache);
-          if (!missingCachedEntry) {
-            smartPullFallbackBatch = smartRes;
+      if (supportsSmartPush && allValuesCached && changedOrUncachedTabs.length > 0) {
+        const checkTabs: SipusTabName[] = changedTabsOnly ? changedOrUncachedTabs : [...SIPUS_SHEET_TABS];
+        const knownRawHashes: Record<string, string> = {};
+        let allCheckTabsHashed = true;
+        for (const tab of checkTabs) {
+          if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
+            knownRawHashes[tab] = rawCache.hashes[tab];
+          } else {
+            allCheckTabsHashed = false;
+            break;
           }
         }
+
+        if (allCheckTabsHashed) {
+          const appUrl = getNonLoopbackPublicAppUrl(db);
+          const fullChangedData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
+          const partialData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
+          const patches: Partial<Record<SipusTabName, TabRowPatch>> = {};
+
+          for (const tab of changedOrUncachedTabs) {
+            fullChangedData[tab] = currentLocalPayloads[tab];
+            const patch = supportsPatchesAndSkipMeta
+              ? buildTabRowPatch(rawCache.values[tab], currentLocalPayloads[tab])
+              : null;
+            if (patch) {
+              patches[tab] = patch;
+            } else {
+              partialData[tab] = currentLocalPayloads[tab];
+            }
+          }
+
+          const skipMeta =
+            supportsPatchesAndSkipMeta &&
+            Boolean(metaVals.google_spreadsheet_id && metaVals.google_spreadsheet_url);
+
+          const smartRes = await appsScriptFetch(target.url, {
+            action: 'smart_push',
+            schemaVersion: remoteSchemaVersion,
+            token: target.token,
+            ...(appUrl ? { appUrl } : {}),
+            ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
+            ...(skipMeta ? { skipMeta: true } : {}),
+            tabs: checkTabs,
+            knownRawHashes,
+            ...(Object.keys(partialData).length > 0 ? { data: partialData } : {}),
+            ...(Object.keys(patches).length > 0 ? { patches } : {}),
+          });
+
+          applyAppsScriptMetadata(db, smartRes);
+
+          if (smartRes.mode === 'pushed') {
+            const syncedAt = String(smartRes.syncedAt || new Date().toISOString());
+            const snapshotHash = computeSnapshotHash(currentLocalPayloads);
+            const pushedValuesHash = computeNormalizedSheetHashFromPayloads(currentLocalPayloads);
+            withImmediateTransaction(db, () => {
+              updateRawTabCacheAfterPush(db, changedOrUncachedTabs, fullChangedData, smartRes.newRawHashes);
+              setSettingValue(db, 'google_sheets_last_sync_at', syncedAt);
+              setSettingValue(db, 'google_sheets_last_hash', snapshotHash);
+              setSettingValue(db, 'google_sheets_last_pull_hash', pushedValuesHash);
+              setSettingValue(db, 'google_sheets_dirty', '0');
+              setSettingValue(db, 'google_sheets_last_error', '');
+              saveSyncedSnapshot(db, currentLocalPayloads);
+            });
+
+            return {
+              mode: 'push',
+              pushed: true,
+              changed: false,
+              updatedCount: 0,
+              insertedCount: 0,
+              deletedCount: 0,
+              syncedAt,
+              inlineEnabledAutoSync: Boolean(options?.enableAutoSyncOnChange && smartRes.autoSyncOnChange === true),
+            };
+          }
+
+          if (smartRes.mode === 'conflict_pull' && Array.isArray(smartRes.valueRanges)) {
+            const { missingCachedEntry } = hydrateAppsScriptValueRanges(db, smartRes, rawCache);
+            if (!missingCachedEntry) {
+              if (checkTabs.length < SIPUS_SHEET_TABS.length) {
+                smartRes.valueRanges = mergeOmittedCachedValueRanges(smartRes.valueRanges, rawCache);
+              }
+              smartPullFallbackBatch = smartRes;
+            }
+          }
+        }
+      }
+
+      if (
+        !smartPullFallbackBatch &&
+        changedTabsOnly &&
+        changedOrUncachedTabs.length > 0 &&
+        changedOrUncachedTabs.length < SIPUS_SHEET_TABS.length
+      ) {
+        const fetchedPartial = await fetchSheetBatchValues(db, target, { tabs: changedOrUncachedTabs });
+        fetchedPartial.valueRanges = mergeOmittedCachedValueRanges(
+          Array.isArray(fetchedPartial?.valueRanges) ? fetchedPartial.valueRanges : [],
+          loadRawTabCache(db)
+        );
+        partialPullBatch = fetchedPartial;
       }
     }
   }
 
-  const batchRes = smartPullFallbackBatch ?? (await fetchSheetBatchValues(db, target));
+  const batchRes = smartPullFallbackBatch ?? partialPullBatch ?? (await fetchSheetBatchValues(db, target));
   const valueRanges: Array<{ range: string; values?: unknown[][] }> = batchRes.valueRanges || [];
   const rawHash = computeNormalizedSheetHashFromValueRanges(valueRanges);
   const lastPullHash = getSettingValue(db, 'google_sheets_last_pull_hash');
@@ -5387,14 +6063,23 @@ type AutoSyncOutcome = {
   inlineEnabledAutoSync?: boolean;
 };
 
-const autoSyncInFlightByDb = new WeakMap<DatabaseSync, Map<string, Promise<AutoSyncOutcome>>>();
-const autoSyncFollowUpByDb = new WeakMap<DatabaseSync, Set<string>>();
+type InFlightAutoSync = {
+  promise: Promise<AutoSyncOutcome>;
+  isFull: boolean;
+};
+type FollowUpAutoSync = {
+  full: boolean;
+  enableAutoSyncOnChange: boolean;
+};
+
+const autoSyncInFlightByDb = new WeakMap<DatabaseSync, Map<string, InFlightAutoSync>>();
+const autoSyncFollowUpByDb = new WeakMap<DatabaseSync, Map<string, FollowUpAutoSync>>();
 
 export async function syncAutoWithSheetsAuto(
   db: DatabaseSync,
   actorUsername: string,
   oauthAccessToken?: string,
-  options?: { enableAutoSyncOnChange?: boolean }
+  options?: { enableAutoSyncOnChange?: boolean; changedTabsOnly?: boolean }
 ): Promise<AutoSyncOutcome> {
   const target = await resolveSyncTarget(db, oauthAccessToken);
   if (!target) {
@@ -5403,22 +6088,28 @@ export async function syncAutoWithSheetsAuto(
 
   let dbInFlight = autoSyncInFlightByDb.get(db);
   if (!dbInFlight) {
-    dbInFlight = new Map<string, Promise<AutoSyncOutcome>>();
+    dbInFlight = new Map<string, InFlightAutoSync>();
     autoSyncInFlightByDb.set(db, dbInFlight);
   }
   let dbFollowUp = autoSyncFollowUpByDb.get(db);
   if (!dbFollowUp) {
-    dbFollowUp = new Set<string>();
+    dbFollowUp = new Map<string, FollowUpAutoSync>();
     autoSyncFollowUpByDb.set(db, dbFollowUp);
   }
 
   const coalesceKey = `${target.mode}:${target.lockKey}`;
+  const callerWantsFull = !options?.changedTabsOnly;
+  const callerNeedsEnable = Boolean(options?.enableAutoSyncOnChange);
   const existing = dbInFlight.get(coalesceKey);
   if (existing) {
-    if (hasPendingLocalChanges(db)) {
-      dbFollowUp.add(coalesceKey);
+    if (hasPendingLocalChanges(db) || (callerWantsFull && !existing.isFull) || callerNeedsEnable) {
+      const prev = dbFollowUp.get(coalesceKey) || { full: false, enableAutoSyncOnChange: false };
+      dbFollowUp.set(coalesceKey, {
+        full: prev.full || callerWantsFull,
+        enableAutoSyncOnChange: prev.enableAutoSyncOnChange || callerNeedsEnable,
+      });
     }
-    return existing;
+    return existing.promise;
   }
 
   const runLoop = (async (): Promise<AutoSyncOutcome> => {
@@ -5426,12 +6117,18 @@ export async function syncAutoWithSheetsAuto(
       runConflictSafeAutoSyncUnlocked(db, target, actorUsername, options)
     );
     while (dbFollowUp.has(coalesceKey)) {
+      const follow = dbFollowUp.get(coalesceKey)!;
       dbFollowUp.delete(coalesceKey);
-      if (!hasPendingLocalChanges(db)) break;
-      const latestSt = getSheetsIntegrationStatus(db);
+      if (!follow.full && !follow.enableAutoSyncOnChange && !hasPendingLocalChanges(db)) break;
+      const latestSt = getSheetsDispatchState(db);
       if (!latestSt.connected || !latestSt.autoSync) break;
+      const nextEntry = dbInFlight.get(coalesceKey);
+      if (nextEntry && follow.full) nextEntry.isFull = true;
       outcome = await runWithSheetLock(target.lockKey, () =>
-        runConflictSafeAutoSyncUnlocked(db, target, actorUsername, options)
+        runConflictSafeAutoSyncUnlocked(db, target, actorUsername, {
+          enableAutoSyncOnChange: follow.enableAutoSyncOnChange,
+          changedTabsOnly: !follow.full,
+        })
       );
     }
     return outcome;
@@ -5440,7 +6137,7 @@ export async function syncAutoWithSheetsAuto(
     dbFollowUp.delete(coalesceKey);
   });
 
-  dbInFlight.set(coalesceKey, runLoop);
+  dbInFlight.set(coalesceKey, { promise: runLoop, isFull: callerWantsFull });
   return runLoop;
 }
 
@@ -5448,7 +6145,11 @@ export async function syncMutationToSheetsNow(
   db: DatabaseSync,
   actorUsername: string,
   oauthAccessToken?: string,
-  options?: { enableAutoSyncOnChange?: boolean }
+  options?: {
+    enableAutoSyncOnChange?: boolean;
+    changedTabsOnly?: boolean;
+    dispatchState?: SheetsDispatchState;
+  }
 ): Promise<{
   connected: boolean;
   synced: boolean;
@@ -5458,12 +6159,14 @@ export async function syncMutationToSheetsNow(
   syncedAt?: string;
   inlineEnabledAutoSync?: boolean;
 }> {
-  const st = getSheetsIntegrationStatus(db);
+  const st = options?.dispatchState ?? getSheetsDispatchState(db);
   if (!st.connected) {
     return { connected: false, synced: false, queued: false };
   }
 
-  setSettingValue(db, 'google_sheets_dirty', '1', actorUsername || 'auto-mutation');
+  if (getSettingValue(db, 'google_sheets_dirty') !== '1') {
+    setSettingValue(db, 'google_sheets_dirty', '1', actorUsername || 'auto-mutation');
+  }
 
   if (!st.autoSync) {
     return {
@@ -5490,7 +6193,10 @@ export async function syncMutationToSheetsNow(
       db,
       actorUsername || 'auto-mutation',
       oauthAccessToken || undefined,
-      options
+      {
+        enableAutoSyncOnChange: options?.enableAutoSyncOnChange,
+        changedTabsOnly: options?.changedTabsOnly ?? true,
+      }
     );
     return {
       connected: true,
@@ -5502,8 +6208,14 @@ export async function syncMutationToSheetsNow(
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : 'Gagal menyinkronkan perubahan ke Google Spreadsheet.';
-    setSettingValue(db, 'google_sheets_last_error', msg.slice(0, 300), 'auto-mutation');
-    setSettingValue(db, 'google_sheets_dirty', '1', 'auto-mutation');
+    setSettingValuesBatch(
+      db,
+      [
+        ['google_sheets_last_error', msg.slice(0, 300)],
+        ['google_sheets_dirty', '1'],
+      ],
+      'auto-mutation'
+    );
     return {
       connected: true,
       synced: false,
@@ -5564,20 +6276,23 @@ export async function connectAppsScriptBridge(
   const title = String(probe.title || 'Spreadsheet SIPUS');
   const triggersInstalled = Boolean(probe.triggersInstalled);
 
-  setSettingValue(db, 'sheets_sync_mode', 'apps_script', actorUsername);
-  setSettingValue(db, 'google_apps_script_url', url, actorUsername);
-  setSettingValue(db, 'google_spreadsheet_id', spreadsheetId, actorUsername);
-  setSettingValue(db, 'google_spreadsheet_url', spreadsheetUrl, actorUsername);
-  setSettingValue(db, 'google_spreadsheet_title', title, actorUsername);
-  setSettingValue(db, 'google_sheets_auto_sync', '1', actorUsername);
-  setSettingValue(db, 'google_sheets_auto_sync_paused_until', '', actorUsername);
-  setSettingValue(db, 'google_sheets_auto_sync_pause_reason', '', actorUsername);
-  setSettingValue(db, 'google_sheets_auto_sync_pause_minutes', '', actorUsername);
-  setSettingValue(db, 'google_apps_script_triggers_ok', triggersInstalled ? '1' : '0', actorUsername);
+  const initialSettings: Array<[string, string]> = [
+    ['sheets_sync_mode', 'apps_script'],
+    ['google_apps_script_url', url],
+    ['google_spreadsheet_id', spreadsheetId],
+    ['google_spreadsheet_url', spreadsheetUrl],
+    ['google_spreadsheet_title', title],
+    ['google_sheets_auto_sync', '1'],
+    ['google_sheets_auto_sync_paused_until', ''],
+    ['google_sheets_auto_sync_pause_reason', ''],
+    ['google_sheets_auto_sync_pause_minutes', ''],
+    ['google_apps_script_triggers_ok', triggersInstalled ? '1' : '0'],
+    ['google_sheets_last_error', ''],
+  ];
   if (probe.schemaVersion) {
-    setSettingValue(db, 'google_apps_script_schema_version', String(probe.schemaVersion), actorUsername);
+    initialSettings.push(['google_apps_script_schema_version', String(probe.schemaVersion)]);
   }
-  setSettingValue(db, 'google_sheets_last_error', '', actorUsername);
+  setSettingValuesBatch(db, initialSettings, actorUsername);
 
   const target: SyncTarget = {
     mode: 'apps_script',
@@ -5682,9 +6397,9 @@ export async function resumeAndSyncAfterStockOpname(
 
   // Ensure Stock Opname changes (sessions, items, damage/missing sheets, and catalog copy updates)
   // are pushed cleanly and, when GAS confirms inline enableAutoSyncOnChange, avoid a redundant second RPC call.
-  setSettingValue(db, 'google_sheets_dirty', '1', actorUsername || 'stock-opname-resume');
   const sheetsSync = await syncMutationToSheetsNow(db, actorUsername, oauthAccessToken, {
     enableAutoSyncOnChange: true,
+    changedTabsOnly: true,
   });
 
   if (preStatus.mode === 'apps_script' && !sheetsSync.inlineEnabledAutoSync) {

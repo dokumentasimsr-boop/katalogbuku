@@ -6171,7 +6171,7 @@ test('Apps Script GAS3 Single-Round-Trip smart_push & Concurrent Conflict-Pull 3
   assert.ok(pushedTabBatches[0].includes('Judul_Koleksi'));
   assert.ok(pushedTabBatches[0].includes('Eksemplar'));
 
-  // 3) Simulate concurrent Sheet edit while App also mutates -> smart_push returns conflict_pull -> 3-way merge!
+  // 3) Untouched-tab Sheet edit is preserved during fast mutation push (checks only ['Kunjungan']) and pulled on full sync-auto
   const jamRow = (gasStore.values.Pengaturan_Profil || []).find((r) => r[0] === 'jam_layanan');
   assert.ok(jamRow);
   jamRow[1] = 'Senin-Jumat 07.30-15.30';
@@ -6180,21 +6180,392 @@ test('Apps Script GAS3 Single-Round-Trip smart_push & Concurrent Conflict-Pull 3
   pushedTabBatches.length = 0;
   const visit2 = await ctx.req('/opac/visits', {
     method: 'POST',
-    body: { visit_type: 'INDIVIDU', visitor_name: 'Budi ConflictMerge 2', gender: 'L', purpose: 'Tugas' },
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Budi FastPush 2', gender: 'L', purpose: 'Tugas' },
   });
   assert.equal(visit2.status, 201);
-  assert.deepEqual(actionCalls, ['smart_push', 'push'], 'conflict_pull reuses smart_push ranges then pushes merged tabs');
+  assert.equal(visit2.data.sheetsSync?.synced, true);
+  assert.deepEqual(actionCalls, ['smart_push'], 'Mutation push checks only changed tabs so untouched Sheet edit does not block save');
+  assert.deepEqual(pushedTabBatches[0], ['Kunjungan']);
+  // Sheet's untouched Pengaturan_Profil edit MUST NOT be overwritten
+  assert.equal(jamRow[1], 'Senin-Jumat 07.30-15.30');
 
-  // Verify BOTH Sheet's edit AND App's new visit survived intact!
+  // Full sync-auto picks up the untouched Pengaturan_Profil Sheet edit
+  const fullSync = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(fullSync.status, 200);
   const jamSetting = ctx.db.prepare("SELECT value FROM library_settings WHERE key = 'jam_layanan'").get() as { value: string };
   assert.equal(jamSetting.value, 'Senin-Jumat 07.30-15.30');
+
+  // 4) Same-tab concurrent edit (Kunjungan edited in Sheet while App adds a new visit) -> conflict_pull -> 3-way merge!
+  const andiRow = (gasStore.values.Kunjungan || []).find((r) => String(r[5]) === 'Andi SmartPush 1');
+  assert.ok(andiRow);
+  andiRow[8] = 'Riset Sheet';
+
+  actionCalls.length = 0;
+  pushedTabBatches.length = 0;
+  const visit3 = await ctx.req('/opac/visits', {
+    method: 'POST',
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Deni ConflictMerge 3', gender: 'L', purpose: 'Diskusi' },
+  });
+  assert.equal(visit3.status, 201);
+  assert.deepEqual(actionCalls, ['smart_push', 'push'], 'Same-tab conflict triggers conflict_pull then pushes merged Kunjungan');
+
   const visitsCheck = await ctx.req('/visits', { token: adminToken });
-  assert.equal(visitsCheck.data.items.some((v: any) => v.visitor_name === 'Budi ConflictMerge 2'), true);
+  const andiAfter = visitsCheck.data.items.find((v: any) => v.visitor_name === 'Andi SmartPush 1');
+  assert.ok(andiAfter);
+  assert.equal(andiAfter.purpose, 'Riset Sheet');
+  assert.equal(visitsCheck.data.items.some((v: any) => v.visitor_name === 'Deni ConflictMerge 3'), true);
   assert.ok(
-    (gasStore.values.Kunjungan || []).some((r) => String(r[5]) === 'Budi ConflictMerge 2'),
+    (gasStore.values.Kunjungan || []).some((r) => String(r[5]) === 'Deni ConflictMerge 3'),
     'Merged Sheet must contain App visit after conflict_pull push-back'
   );
+  // Untouched Pengaturan_Profil remained preserved
+  assert.equal(jamRow[1], 'Senin-Jumat 07.30-15.30');
 });
+
+test('GAS4 Row-Level Patch smart_push, Inline Borrow Sync, GAS2 Partial Pull & OAuth Selective batchClear', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const cryptoMod = await import('node:crypto');
+
+  const gas4Url = 'https://script.google.com/macros/s/sipus-gas4-patch/exec';
+  const gas2Url = 'https://script.google.com/macros/s/sipus-gas2-legacy/exec';
+  const gasStore: {
+    schemaVersion: string;
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, string[][]>;
+  } = {
+    schemaVersion: '2026.12-GAS4',
+    spreadsheetId: 'sheet_gas4_001',
+    title: 'SIPUS GAS4 Fast Patch',
+    values: {},
+  };
+
+  const hashMatrix = (rows: unknown[][] | undefined) => {
+    const clean = (rows || []).map((r) => r.map((c) => (c === null || c === undefined ? '' : String(c))));
+    return cryptoMod.createHash('sha256').update(JSON.stringify(clean), 'utf8').digest('hex');
+  };
+
+  const gasRequests: Array<Record<string, any>> = [];
+  const oauthBatchClearCalls: string[][] = [];
+  const oauthBatchUpdateCalls: string[][] = [];
+  const oauthStore: Record<string, unknown[][]> = {};
+  const oauthSheetId = 'oauth_skip_clear_001';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith('https://script.google.com/')) {
+      const payload = init?.body ? JSON.parse(String(init.body)) : {};
+      gasRequests.push(payload);
+      const action = String(payload.action || 'push');
+      const isGas4 = gasStore.schemaVersion === '2026.12-GAS4';
+
+      const buildRanges = (tabs: string[], known: Record<string, string> | null) =>
+        tabs.map((tab) => {
+          const rows = gasStore.values[tab] || [];
+          const rawHash = hashMatrix(rows);
+          if (known && known[tab] && known[tab] === rawHash) {
+            return { range: `${tab}!A:ZZ`, unchanged: true, rawHash };
+          }
+          return { range: `${tab}!A:ZZ`, values: rows, rawHash };
+        });
+
+      if (action === 'pull') {
+        const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            schemaVersion: gasStore.schemaVersion,
+            spreadsheetId: gasStore.spreadsheetId,
+            spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+            title: gasStore.title,
+            autoSyncOnChange: true,
+            triggersInstalled: true,
+            valueRanges: buildRanges(tabs, payload.knownRawHashes || null),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (action === 'smart_push') {
+        assert.ok(isGas4, 'smart_push should only be sent to GAS3/GAS4');
+        const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : [];
+        const known = payload.knownRawHashes || {};
+        const ranges = buildRanges(tabs, known);
+        const allUnchanged = ranges.length > 0 && ranges.every((vr: any) => vr.unchanged === true);
+        if (!allUnchanged) {
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mode: 'conflict_pull',
+              schemaVersion: gasStore.schemaVersion,
+              autoSyncOnChange: true,
+              triggersInstalled: true,
+              valueRanges: ranges,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        const newRawHashes: Record<string, string> = {};
+        const patches = payload.patches || {};
+        for (const [tab, patch] of Object.entries<any>(patches)) {
+          const cur = (gasStore.values[tab] || []).slice(0);
+          assert.equal(cur.length, patch.prevRows);
+          for (const chunk of patch.ranges) {
+            for (let i = 0; i < chunk.rows.length; i++) {
+              cur[chunk.startRow - 1 + i] = chunk.rows[i].map((c: unknown) => (c == null ? '' : String(c)));
+            }
+          }
+          const next = cur.slice(0, patch.totalRows);
+          gasStore.values[tab] = next;
+          newRawHashes[tab] = hashMatrix(next);
+        }
+        const data = payload.data || {};
+        for (const [tab, rows] of Object.entries<any>(data)) {
+          const stringified = (rows as unknown[][]).map((r) => r.map((c) => (c == null ? '' : String(c))));
+          gasStore.values[tab] = stringified;
+          newRawHashes[tab] = hashMatrix(stringified);
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            mode: 'pushed',
+            schemaVersion: gasStore.schemaVersion,
+            ...(payload.skipMeta
+              ? {}
+              : {
+                  spreadsheetId: gasStore.spreadsheetId,
+                  spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+                  title: gasStore.title,
+                }),
+            autoSyncOnChange: true,
+            triggersInstalled: true,
+            newRawHashes,
+            syncedAt: new Date().toISOString(),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const data = payload.data || {};
+      const newRawHashes: Record<string, string> = {};
+      for (const [tab, rows] of Object.entries<any>(data)) {
+        const stringified = (rows as unknown[][]).map((r) => r.map((c) => (c == null ? '' : String(c))));
+        gasStore.values[tab] = stringified;
+        if (isGas4) newRawHashes[tab] = hashMatrix(stringified);
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: gasStore.schemaVersion,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+          ...(isGas4 ? { newRawHashes } : {}),
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (urlStr.startsWith('https://sheets.googleapis.com/')) {
+      if (urlStr.includes(`/v4/spreadsheets/${oauthSheetId}?fields=`)) {
+        return new Response(
+          JSON.stringify({
+            properties: { title: 'OAuth Sheet' },
+            sheets: Object.keys(oauthStore).map((title, idx) => ({ properties: { sheetId: idx + 1, title } })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.includes(`${oauthSheetId}:batchUpdate`) && init?.method === 'POST') {
+        const bodyJson = JSON.parse(String(init.body || '{}'));
+        for (const r of bodyJson?.requests || []) {
+          const title = r?.addSheet?.properties?.title;
+          if (title && !oauthStore[title]) oauthStore[title] = [];
+        }
+        return new Response(JSON.stringify({ replies: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.includes('/values:batchGet?')) {
+        const parsed = new URL(urlStr);
+        const ranges = parsed.searchParams.getAll('ranges');
+        return new Response(
+          JSON.stringify({
+            spreadsheetId: oauthSheetId,
+            valueRanges: ranges.map((r) => ({ range: r, values: oauthStore[r.split('!')[0]] || [] })),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (urlStr.endsWith('/values:batchClear') && init?.method === 'POST') {
+        const bodyJson = JSON.parse(String(init.body));
+        oauthBatchClearCalls.push(bodyJson.ranges || []);
+        for (const r of bodyJson.ranges || []) {
+          oauthStore[String(r).split('!')[0]] = [];
+        }
+        return new Response(JSON.stringify({ spreadsheetId: oauthSheetId, clearedRanges: bodyJson.ranges || [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.endsWith('/values:batchUpdate') && init?.method === 'POST') {
+        const bodyJson = JSON.parse(String(init.body));
+        oauthBatchUpdateCalls.push((bodyJson.data || []).map((d: any) => String(d.range).split('!')[0]));
+        for (const d of bodyJson.data || []) {
+          oauthStore[String(d.range).split('!')[0]] = d.values || [];
+        }
+        return new Response(JSON.stringify({ spreadsheetId: oauthSheetId, totalUpdatedRows: 1 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(JSON.stringify({ error: { message: `Unexpected Sheets URL: ${urlStr}` } }), { status: 404 });
+    }
+
+    return origFetch(input, init);
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admingas4', full_name: 'Admin GAS4', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  // Verify generated GAS4 Code.gs parses as valid JavaScript and includes GAS4 optimizations
+  const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
+  const scriptCode = String(tplRes.data.scriptCode || '');
+  assert.ok(scriptCode.includes("SIPUS_SCHEMA_VERSION = '2026.12-GAS4'"));
+  assert.ok(scriptCode.includes('findSheetCaseInsensitive_'));
+  assert.ok(scriptCode.includes('payload.patches'));
+  assert.ok(scriptCode.includes('payload.skipMeta'));
+  assert.doesNotThrow(() => new Function(scriptCode), 'Generated Code.gs must be syntactically valid JS');
+
+  // Seed 1 member + 40 book copies before connecting
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  const siswaType = master.data.member_types.find((mt: any) => mt.code === 'SISWA');
+  const kelas = master.data.classes[0];
+  const memberRes = await ctx.req('/members', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      member_number: 'ANG-G4-001',
+      full_name: 'Nadia PatchTest',
+      member_type_id: siswaType.id,
+      class_id: kelas.id,
+      status: 'AKTIF',
+    },
+  });
+  assert.equal(memberRes.status, 201);
+
+  const copies = Array.from({ length: 40 }, (_, i) => ({
+    accession_number: `G4-${String(i + 1).padStart(3, '0')}`,
+    rack_id: rackId,
+  }));
+  const bookRes = await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: { title: 'Algoritma Cepat', author: 'Prof. Budi', ddc_class: '005', copies },
+  });
+  assert.equal(bookRes.status, 201);
+
+  // Connect GAS4
+  const conn4 = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gas4Url, mode: 'push' },
+  });
+  assert.equal(conn4.status, 200);
+  const st4 = await ctx.req('/sheets/status', { token: adminToken });
+  assert.equal(st4.data.appsScriptSchemaVersion, '2026.12-GAS4');
+  assert.equal(st4.data.scriptUpdateAvailable, false);
+
+  // 1) Borrow 1 copy -> MUST complete in 1 smart_push with row-level patch for Eksemplar (1 row, not 41!), skipMeta: true, and return sheetsSync.synced === true inline!
+  gasRequests.length = 0;
+  const borrowRes = await ctx.req('/circulation/borrow', {
+    method: 'POST',
+    token: adminToken,
+    body: { member_number: 'ANG-G4-001', accession_number: 'G4-017' },
+  });
+  assert.equal(borrowRes.status, 201);
+  assert.equal(borrowRes.data.sheetsSync?.synced, true, 'Borrow response must confirm immediate sync inline');
+  assert.equal(gasRequests.length, 1, 'Expected exactly 1 HTTP request to GAS4');
+  const reqPayload = gasRequests[0];
+  assert.equal(reqPayload.action, 'smart_push');
+  assert.equal(reqPayload.skipMeta, true);
+  assert.ok(Array.isArray(reqPayload.tabs) && reqPayload.tabs.length < 18, `Expected only changed tabs checked, got ${reqPayload.tabs?.length}`);
+  assert.ok(reqPayload.patches?.Eksemplar, 'Expected row-level patch for Eksemplar');
+  assert.equal(reqPayload.data?.Eksemplar, undefined, 'Full Eksemplar matrix must be omitted when patched');
+  assert.equal(reqPayload.patches.Eksemplar.ranges.length, 1);
+  assert.equal(reqPayload.patches.Eksemplar.ranges[0].rows.length, 1, 'Only the 1 borrowed copy row should be sent');
+  assert.equal(gasStore.values.Eksemplar.length, 41);
+  assert.ok(gasStore.values.Eksemplar.some((r) => r.includes('G4-017') && r.includes('DIPINJAM')));
+  assert.ok(gasStore.values.Sirkulasi.length >= 2);
+  assert.ok(gasStore.values.Kunjungan.some((r) => String(r[5]) === 'Nadia PatchTest'));
+
+  // 2) GAS2 legacy script -> scriptUpdateAvailable === true, and mutation pull requests ONLY changed tabs!
+  gasStore.schemaVersion = '2026.12-GAS2';
+  const conn2 = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gas2Url, mode: 'push' },
+  });
+  assert.equal(conn2.status, 200);
+  const st2 = await ctx.req('/sheets/status', { token: adminToken });
+  assert.equal(st2.data.appsScriptSchemaVersion, '2026.12-GAS2');
+  assert.equal(st2.data.scriptUpdateAvailable, true);
+
+  // Warm cache with 1 full sync-auto, then mutate only Kunjungan
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  gasRequests.length = 0;
+  const gas2Visit = await ctx.req('/opac/visits', {
+    method: 'POST',
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Rina GAS2Fast', gender: 'P', purpose: 'Membaca' },
+  });
+  assert.equal(gas2Visit.status, 201);
+  assert.equal(gas2Visit.data.sheetsSync?.synced, true);
+  assert.equal(gasRequests.length, 2);
+  assert.equal(gasRequests[0].action, 'pull');
+  assert.deepEqual(gasRequests[0].tabs, ['Kunjungan'], 'GAS2 mutation pull must check only changed tab(s)');
+  assert.equal(gasRequests[1].action, 'push');
+  assert.deepEqual(Object.keys(gasRequests[1].data || {}), ['Kunjungan']);
+
+  // 3) OAuth mode -> skips values:batchClear when adding a row (no tab shrinks)
+  ctx.db.prepare("INSERT OR REPLACE INTO library_settings (key, value, updated_at, updated_by) VALUES ('sheets_sync_mode', 'oauth', datetime('now'), 'test')").run();
+  ctx.db.prepare("INSERT OR REPLACE INTO library_settings (key, value, updated_at, updated_by) VALUES ('google_spreadsheet_id', ?, datetime('now'), 'test')").run(oauthSheetId);
+  ctx.db.prepare("INSERT OR REPLACE INTO library_settings (key, value, updated_at, updated_by) VALUES ('google_sheets_auto_sync', '1', datetime('now'), 'test')").run();
+
+  const initialPush = await ctx.req('/sheets/push', {
+    method: 'POST',
+    token: adminToken,
+    googleToken: 'mock-oauth-token',
+  });
+  assert.equal(initialPush.status, 200);
+
+  oauthBatchClearCalls.length = 0;
+  oauthBatchUpdateCalls.length = 0;
+  const oauthVisit = await ctx.req('/opac/visits', {
+    method: 'POST',
+    googleToken: 'mock-oauth-token',
+    body: { visit_type: 'INDIVIDU', visitor_name: 'Tari OAuthFast', gender: 'P', purpose: 'Belajar' },
+  });
+  assert.equal(oauthVisit.status, 201);
+  assert.equal(oauthVisit.data.sheetsSync?.synced, true);
+  assert.equal(oauthBatchClearCalls.length, 0, 'OAuth push must skip values:batchClear when no tab shrank');
+  assert.deepEqual(oauthBatchUpdateCalls, [['Kunjungan']]);
+});
+
 
 
 

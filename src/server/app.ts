@@ -13,7 +13,8 @@ import { createLiteracyRouter } from './routes/literacy.ts';
 import { createAdminDocsRouter } from './routes/adminDocs.ts';
 import { createReportsRouter } from './routes/reports.ts';
 import { createSheetsRouter } from './routes/sheets.ts';
-import { getSheetsIntegrationStatus, syncMutationToSheetsNow } from './sheetsSync.ts';
+import { isServerlessRuntime } from './db.ts';
+import { getSheetsDispatchState, syncMutationToSheetsNow } from './sheetsSync.ts';
 
 function shouldAutoPushMutation(method: string, reqPath: string): boolean {
   if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(method.toUpperCase())) return false;
@@ -101,30 +102,97 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
     const method = req.method;
 
     if (shouldAutoPushMutation(method, reqPath)) {
+      const isRapidScan = reqPath.includes('/stock-opnames/') && reqPath.endsWith('/scan');
+      const registerWaitUntil = (p: Promise<unknown>) => {
+        const requestContext = (
+          globalThis as Record<symbol, { get?: () => { waitUntil?: (promise: Promise<unknown>) => void } }>
+        )[Symbol.for('@vercel/request-context')]?.get?.();
+        if (typeof requestContext?.waitUntil === 'function') {
+          requestContext.waitUntil(p);
+        }
+      };
+
+      const startMutationSync = (dispatchState?: ReturnType<typeof getSheetsDispatchState>) => {
+        const syncPromise = syncMutationToSheetsNow(db, 'auto-mutation', googleToken || undefined, {
+          changedTabsOnly: true,
+          dispatchState,
+        }).catch((err) => {
+          console.error('Auto-push gagal:', err);
+          return {
+            connected: true,
+            synced: false,
+            queued: true,
+            mode: 'none' as const,
+            reason: err instanceof Error ? err.message : 'Gagal menyinkronkan ke Spreadsheet.',
+          };
+        });
+        registerWaitUntil(syncPromise);
+        return syncPromise;
+      };
+
+      if (!isRapidScan) {
+        const origJson = res.json.bind(res);
+        res.json = ((body?: unknown) => {
+          if (res.statusCode < 200 || res.statusCode >= 300 || res.locals?.sheetsAutoSyncHandled) {
+            return origJson(body);
+          }
+          let st: ReturnType<typeof getSheetsDispatchState>;
+          try {
+            st = getSheetsDispatchState(db);
+          } catch (err) {
+            console.error('Auto-push check gagal:', err);
+            return origJson(body);
+          }
+          if (!st.connected) {
+            return origJson(body);
+          }
+
+          res.locals.sheetsAutoSyncHandled = true;
+          const syncPromise = startMutationSync(st);
+          const shouldAwaitNetwork = st.autoSync && (!st.requiresGoogleLogin || Boolean(googleToken));
+          if (!shouldAwaitNetwork) {
+            return origJson(body);
+          }
+
+          const awaitBudgetMs = isServerlessRuntime() ? 10_000 : 6_000;
+          let timer: ReturnType<typeof setTimeout> | null = null;
+          const timeoutPromise = new Promise<'timeout'>((resolve) => {
+            timer = setTimeout(() => resolve('timeout'), awaitBudgetMs);
+          });
+
+          void Promise.race([syncPromise, timeoutPromise]).then((result) => {
+            if (timer) clearTimeout(timer);
+            if (res.headersSent) return;
+            const canAttachSync =
+              body !== null &&
+              typeof body === 'object' &&
+              !Array.isArray(body) &&
+              !Object.prototype.hasOwnProperty.call(body, 'sheetsSync');
+            if (canAttachSync && result !== 'timeout' && result.connected) {
+              origJson({ ...(body as Record<string, unknown>), sheetsSync: result });
+              return;
+            }
+            if (canAttachSync && result === 'timeout') {
+              origJson({
+                ...(body as Record<string, unknown>),
+                sheetsSync: { connected: true, synced: false, queued: true, mode: 'none' },
+              });
+              return;
+            }
+            origJson(body);
+          });
+          return res;
+        }) as typeof res.json;
+      }
+
       res.on('finish', () => {
         if (res.statusCode < 200 || res.statusCode >= 300) return;
         if (res.locals?.sheetsAutoSyncHandled) return;
         try {
-          const st = getSheetsIntegrationStatus(db);
+          const st = getSheetsDispatchState(db);
           if (!st.connected) return;
-
-          // Record pending local mutation so offline or queued changes push automatically
-          db.prepare(
-            `INSERT INTO library_settings (key, value, updated_at, updated_by)
-             VALUES ('google_sheets_dirty', '1', datetime('now'), 'auto-mutation')
-             ON CONFLICT(key) DO UPDATE SET value = '1', updated_at = datetime('now'), updated_by = 'auto-mutation'`
-          ).run();
-
-          if (!st.autoSync) return;
-          if (st.requiresGoogleLogin && !googleToken) return;
-
-          const syncPromise = syncMutationToSheetsNow(db, 'auto-mutation', googleToken || undefined);
-          const requestContext = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } }>)[
-            Symbol.for('@vercel/request-context')
-          ]?.get?.();
-          if (typeof requestContext?.waitUntil === 'function') {
-            requestContext.waitUntil(syncPromise);
-          }
+          res.locals.sheetsAutoSyncHandled = true;
+          void startMutationSync(st);
         } catch (err) {
           console.error('Auto-push check gagal:', err);
         }
