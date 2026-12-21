@@ -6916,6 +6916,210 @@ test('GAS5 Code.gs Runtime: No Webhook Deadlock, Lock-Free Ping/Pull, Auto-Expan
   );
 });
 
+test('Cross-Instance OPAC Borrow Sync Preserves Sirkulasi, Kunjungan, and Eksemplar Without Wiping', async (t) => {
+  const ctxA = await startTestServer();
+  const ctxB = await startTestServer();
+  const origFetch = globalThis.fetch;
+
+  const gasUrl = 'https://script.google.com/macros/s/sipus-cross-instance-test/exec';
+  const gasStore: {
+    spreadsheetId: string;
+    title: string;
+    values: Record<string, unknown[][]>;
+  } = {
+    spreadsheetId: 'sheet_cross_inst_001',
+    title: 'SIPUS Cross Instance Test',
+    values: {},
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'ping') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          schemaVersion: '2026.12-GAS5',
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(gasStore.values);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          spreadsheetId: gasStore.spreadsheetId,
+          spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+          title: gasStore.title,
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: gasStore.values[tab] || [],
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const data = payload.data || {};
+    for (const [tab, rows] of Object.entries(data)) {
+      gasStore.values[tab] = rows as unknown[][];
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        spreadsheetId: gasStore.spreadsheetId,
+        spreadsheetUrl: `https://docs.google.com/spreadsheets/d/${gasStore.spreadsheetId}/edit`,
+        title: gasStore.title,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctxA.close();
+    await ctxB.close();
+  });
+
+  // Setup Instance A (production/OPAC) and seed catalog + member
+  const setupA = await ctxA.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admina', full_name: 'Admin Instance A', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupA.status, 201);
+  const tokenA = setupA.data.token as string;
+
+  const masterA = await ctxA.req('/master/all', { token: tokenA });
+  const siswaTypeA = masterA.data.member_types.find((mt: any) => mt.code === 'SISWA');
+
+  const memRes = await ctxA.req('/members', {
+    method: 'POST',
+    token: tokenA,
+    body: {
+      member_number: 'CROSS-ANG-001',
+      full_name: 'Siswa Lintas Instance',
+      gender: 'L',
+      member_type_id: siswaTypeA.id,
+      status: 'AKTIF',
+    },
+  });
+  assert.equal(memRes.status, 201);
+
+  const bookRes = await ctxA.req('/catalog/titles', {
+    method: 'POST',
+    token: tokenA,
+    body: {
+      title: 'Buku Lintas Instance',
+      author: 'Pengarang',
+      copies: [
+        { accession_number: 'CROSS-CPY-001' },
+        { accession_number: 'CROSS-CPY-002' },
+      ],
+    },
+  });
+  assert.equal(bookRes.status, 201);
+
+  const connA = await ctxA.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: tokenA,
+    body: { url: gasUrl, mode: 'push' },
+  });
+  assert.equal(connA.status, 200);
+  await ctxA.req('/sheets/sync-auto', { method: 'POST', token: tokenA });
+
+  // Setup Instance B (secondary/dev server with empty loans & visits) and pull base catalog/member
+  const setupB = await ctxB.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminb', full_name: 'Admin Instance B', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupB.status, 201);
+  const tokenB = setupB.data.token as string;
+
+  const connB = await ctxB.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: tokenB,
+    body: { url: gasUrl, mode: 'pull' },
+  });
+  assert.equal(connB.status, 200);
+  assert.equal((await ctxB.req('/circulation/loans', { token: tokenB })).data.items.length, 0);
+
+  // Instance A performs public /opac/borrow -> writes Sirkulasi (id > 0), Kunjungan (id > 0), Eksemplar (DIPINJAM)
+  const opacRes = await ctxA.req('/opac/borrow', {
+    method: 'POST',
+    body: { member_number: 'CROSS-ANG-001', accession_number: 'CROSS-CPY-001', notes: 'Pinjam via Vercel OPAC' },
+  });
+  assert.equal(opacRes.status, 201);
+  const loanA = opacRes.data.loan;
+  assert.equal((gasStore.values.Sirkulasi || []).length, 2, 'Instance A borrow must write Sirkulasi row');
+  assert.equal((gasStore.values.Kunjungan || []).length, 2, 'Instance A borrow must write Kunjungan row');
+  assert.ok(
+    gasStore.values.Eksemplar.some((r) => r[2] === 'CROSS-CPY-001' && r[9] === 'DIPINJAM'),
+    'Instance A borrow must mark Eksemplar DIPINJAM'
+  );
+
+  // Instance B runs auto-sync (this previously dropped Sirkulasi row while inserting Kunjungan and wiped Sirkulasi!)
+  const syncB = await ctxB.req('/sheets/sync-auto', { method: 'POST', token: tokenB });
+  assert.equal(syncB.status, 200);
+
+  // Verify Google Sheet Sirkulasi, Kunjungan, and Eksemplar all remain intact
+  assert.equal((gasStore.values.Sirkulasi || []).length, 2, 'Sirkulasi row must NOT be wiped by Instance B push-back');
+  assert.equal(gasStore.values.Sirkulasi[1][0], loanA.id, 'Sheet Sirkulasi row must preserve original id');
+  assert.equal(gasStore.values.Sirkulasi[1][1], loanA.loan_code, 'Sheet Sirkulasi row must preserve loan_code');
+  assert.equal(gasStore.values.Sirkulasi[1][10], 'DIPINJAM');
+  assert.equal((gasStore.values.Kunjungan || []).length, 2, 'Kunjungan must NOT get a duplicate auto-visit row');
+  assert.ok(
+    gasStore.values.Eksemplar.some((r) => r[2] === 'CROSS-CPY-001' && r[9] === 'DIPINJAM'),
+    'Eksemplar must stay DIPINJAM after Instance B sync'
+  );
+
+  // Verify Instance B database imported the loan, single visit, and DIPINJAM copy status
+  const loansB = await ctxB.req('/circulation/loans', { token: tokenB });
+  assert.equal(loansB.data.items.length, 1);
+  assert.equal(loansB.data.items[0].id, loanA.id);
+  assert.equal(loansB.data.items[0].loan_code, loanA.loan_code);
+  assert.equal(loansB.data.items[0].status, 'DIPINJAM');
+
+  const visitsB = ctxB.db.prepare('SELECT COUNT(*) as c FROM visits').get() as { c: number };
+  assert.equal(visitsB.c, 1, 'Instance B must have exactly 1 visit row');
+
+  const copiesB = await ctxB.req('/catalog/copies?q=CROSS-CPY-001', { token: tokenB });
+  assert.equal(copiesB.data.items[0].status, 'DIPINJAM');
+
+  // Historical returned loan from another instance (with positive id) also imports cleanly without flipping copy to DIPINJAM
+  const today = new Date().toISOString().slice(0, 10);
+  gasStore.values.Sirkulasi = [
+    ...gasStore.values.Sirkulasi,
+    [99, 'PJ-HIST-0099', 'CROSS-CPY-002', 'CROSS-ANG-001', 'Siswa Lintas Instance', 'Buku Lintas Instance', today, today, today, 0, 'KEMBALI', 0, 0, 'Admin A', 'Admin A', 'Riwayat selesai'],
+  ];
+  await ctxB.req('/sheets/sync-auto', { method: 'POST', token: tokenB });
+  const histLoanB = ctxB.db.prepare('SELECT id, status, returned_by_name FROM loans WHERE id = 99').get() as
+    | { id: number; status: string; returned_by_name: string | null }
+    | undefined;
+  assert.ok(histLoanB, 'Historical returned loan with positive id must be imported');
+  assert.equal(histLoanB.status, 'KEMBALI');
+  assert.equal(histLoanB.returned_by_name, 'Admin A');
+  const copy2B = await ctxB.req('/catalog/copies?q=CROSS-CPY-002', { token: tokenB });
+  assert.equal(copy2B.data.items[0].status, 'TERSEDIA');
+
+  // Subsequent sync on Instance A stays completely consistent
+  await ctxA.req('/sheets/sync-auto', { method: 'POST', token: tokenA });
+  assert.equal((gasStore.values.Sirkulasi || []).length, 3);
+  assert.equal((gasStore.values.Kunjungan || []).length, 2);
+  assert.ok(
+    gasStore.values.Eksemplar.some((r) => r[2] === 'CROSS-CPY-001' && r[9] === 'DIPINJAM'),
+    'CROSS-CPY-001 must remain DIPINJAM after round-trip'
+  );
+});
+
 
 
 

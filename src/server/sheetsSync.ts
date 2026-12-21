@@ -4277,7 +4277,130 @@ async function pullTargetUnlocked(
         presentLoanIds.add(idNum);
         if (locallyEdited.Sirkulasi.has(String(idNum))) continue;
         const cur = loanByIdMap.get(idNum);
-        if (!cur) continue;
+        if (!cur) {
+          // Loan created on another app instance (e.g. Vercel / OPAC) or assigned an ID in Sheets
+          const acc = cleanStr(row.accession_number, 60);
+          const memNo = cleanStr(row.member_number, 60);
+          if (!acc || !memNo) continue;
+          const rawLoanCode = cleanStr(row.loan_code, 60);
+          const loanCode =
+            rawLoanCode ||
+            `PJ-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
+          const dupId = loanIdByCodeMap.get(loanCode);
+          if (dupId) {
+            presentLoanIds.add(dupId);
+            continue;
+          }
+          const copy = db
+            .prepare(
+              `SELECT bc.id, bc.accession_number, bc.status, bt.title
+               FROM book_copies bc JOIN book_titles bt ON bt.id = bc.title_id
+               WHERE bc.accession_number = ?
+               ORDER BY (bc.archived_at IS NULL) DESC, bc.id ASC
+               LIMIT 1`
+            )
+            .get(acc) as { id: number; accession_number: string; status: string; title: string } | undefined;
+          const member = db
+            .prepare(
+              `SELECT m.id, m.member_number, m.full_name, m.status, mt.loan_days
+               FROM members m
+               JOIN member_types mt ON mt.id = m.member_type_id
+               WHERE m.member_number = ?
+               ORDER BY (m.archived_at IS NULL) DESC, m.id ASC
+               LIMIT 1`
+            )
+            .get(memNo) as
+            | { id: number; member_number: string; full_name: string; status: string; loan_days: number }
+            | undefined;
+          if (!copy || !member) continue;
+
+          const today = new Date().toISOString().slice(0, 10);
+          const loanDate = normalizeSheetDate(row.loan_date, today);
+          const defaultDue = new Date(new Date(loanDate + 'T00:00:00Z').getTime() + (member.loan_days || 7) * 86400_000)
+            .toISOString()
+            .slice(0, 10);
+          const dueDate = normalizeSheetDate(row.due_date, defaultDue);
+          const sheetStatus = ['DIPINJAM', 'KEMBALI', 'TERLAMBAT', 'HILANG', 'RUSAK', 'SELESAI_GANTI'].includes(
+            (row.status || '').toUpperCase()
+          )
+            ? row.status.toUpperCase()
+            : 'DIPINJAM';
+          const retDate =
+            sheetStatus === 'KEMBALI' || sheetStatus === 'SELESAI_GANTI'
+              ? normalizeSheetDate(row.return_date, today)
+              : cleanStr(row.return_date, 20)
+                ? normalizeSheetDate(row.return_date, '') || null
+                : null;
+          const extCount = Math.max(0, Number(row.extended_count) || 0);
+          const overdueDays = Math.max(0, Number(row.overdue_days) || 0);
+          const fineAmount = parseSheetMoneyInt(row.fine_amount, 0);
+          const processedByName = cleanStr(row.processed_by_name, 100) || `${actorUsername} (Sheets)`;
+          const returnedByName = cleanStr(row.returned_by_name, 100) || null;
+          const notes = cleanStr(row.notes, 250);
+          const memberNameSnapshot = cleanStr(row.member_name, 140) || member.full_name;
+          const titleSnapshot = cleanStr(row.title, 200) || copy.title;
+
+          db.prepare(
+            `INSERT INTO loans (
+               id, loan_code, copy_id, member_id, member_number_snapshot, member_name_snapshot,
+               accession_number_snapshot, title_snapshot, loan_date, due_date, return_date, extended_count,
+               status, overdue_days, fine_amount, processed_by_name, returned_by_name, notes
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ).run(
+            idNum,
+            loanCode,
+            copy.id,
+            member.id,
+            member.member_number,
+            memberNameSnapshot,
+            copy.accession_number,
+            titleSnapshot,
+            loanDate,
+            dueDate,
+            retDate,
+            extCount,
+            sheetStatus,
+            overdueDays,
+            fineAmount,
+            processedByName,
+            returnedByName,
+            notes
+          );
+
+          if (sheetStatus === 'DIPINJAM' || sheetStatus === 'TERLAMBAT') {
+            db.prepare("UPDATE book_copies SET status = 'DIPINJAM', updated_at = datetime('now') WHERE id = ?").run(copy.id);
+          } else if (sheetStatus === 'HILANG') {
+            db.prepare("UPDATE book_copies SET status = 'HILANG', condition = 'HILANG', updated_at = datetime('now') WHERE id = ?").run(copy.id);
+          } else if (sheetStatus === 'RUSAK') {
+            db.prepare("UPDATE book_copies SET status = 'RUSAK', condition = 'RUSAK_BERAT', updated_at = datetime('now') WHERE id = ?").run(copy.id);
+          } else if (sheetStatus === 'KEMBALI' || sheetStatus === 'SELESAI_GANTI') {
+            const otherActive = db
+              .prepare("SELECT id FROM loans WHERE copy_id = ? AND id != ? AND status IN ('DIPINJAM','TERLAMBAT') LIMIT 1")
+              .get(copy.id, idNum);
+            if (!otherActive) {
+              db.prepare("UPDATE book_copies SET status = 'TERSEDIA', updated_at = datetime('now') WHERE id = ? AND status = 'DIPINJAM'").run(copy.id);
+            }
+          }
+
+          presentLoanIds.add(idNum);
+          loanByIdMap.set(idNum, {
+            id: idNum,
+            loan_code: loanCode,
+            copy_id: copy.id,
+            member_id: member.id,
+            status: sheetStatus,
+            due_date: dueDate,
+            return_date: retDate,
+            extended_count: extCount,
+            overdue_days: overdueDays,
+            fine_amount: fineAmount,
+            notes,
+          });
+          loanIdByCodeMap.set(loanCode, idNum);
+          sheetModifiedLoanIds.add(idNum);
+          insertedCount++;
+          continue;
+        }
         const dueDate = normalizeSheetDate(row.due_date, cur.due_date);
         const notes = cleanStr(row.notes, 250);
         const overdueDays = Math.max(0, Number(row.overdue_days) || 0);
