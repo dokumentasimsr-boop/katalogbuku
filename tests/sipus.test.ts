@@ -6442,13 +6442,14 @@ test('GAS4 Row-Level Patch smart_push, Inline Borrow Sync, GAS2 Partial Pull & O
   assert.equal(setupRes.status, 201);
   const adminToken = setupRes.data.token as string;
 
-  // Verify generated GAS4 Code.gs parses as valid JavaScript and includes GAS4 optimizations
+  // Verify generated GAS5 Code.gs parses as valid JavaScript and includes GAS4/GAS5 optimizations
   const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
   const scriptCode = String(tplRes.data.scriptCode || '');
-  assert.ok(scriptCode.includes("SIPUS_SCHEMA_VERSION = '2026.12-GAS4'"));
+  assert.ok(scriptCode.includes("SIPUS_SCHEMA_VERSION = '2026.12-GAS5'"));
   assert.ok(scriptCode.includes('findSheetCaseInsensitive_'));
   assert.ok(scriptCode.includes('payload.patches'));
   assert.ok(scriptCode.includes('payload.skipMeta'));
+  assert.ok(scriptCode.includes('SIPUS_WEBHOOK_INFLIGHT'));
   assert.doesNotThrow(() => new Function(scriptCode), 'Generated Code.gs must be syntactically valid JS');
 
   // Seed 1 member + 40 book copies before connecting
@@ -6489,7 +6490,7 @@ test('GAS4 Row-Level Patch smart_push, Inline Borrow Sync, GAS2 Partial Pull & O
   assert.equal(conn4.status, 200);
   const st4 = await ctx.req('/sheets/status', { token: adminToken });
   assert.equal(st4.data.appsScriptSchemaVersion, '2026.12-GAS4');
-  assert.equal(st4.data.scriptUpdateAvailable, false);
+  assert.equal(st4.data.scriptUpdateAvailable, true, 'GAS4 should prompt upgrade to GAS5 deadlock/speed fix while remaining patch-compatible');
 
   // 1) Borrow 1 copy -> MUST complete in 1 smart_push with row-level patch for Eksemplar (1 row, not 41!), skipMeta: true, and return sheetsSync.synced === true inline!
   gasRequests.length = 0;
@@ -6564,6 +6565,355 @@ test('GAS4 Row-Level Patch smart_push, Inline Borrow Sync, GAS2 Partial Pull & O
   assert.equal(oauthVisit.data.sheetsSync?.synced, true);
   assert.equal(oauthBatchClearCalls.length, 0, 'OAuth push must skip values:batchClear when no tab shrank');
   assert.deepEqual(oauthBatchUpdateCalls, [['Kunjungan']]);
+});
+
+test('GAS5 Code.gs Runtime: No Webhook Deadlock, Lock-Free Ping/Pull, Auto-Expand Borrow Patch & No Patch Restyling', async (t) => {
+  const vm = await import('node:vm');
+  const cryptoMod = await import('node:crypto');
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setupRes = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admingas5', full_name: 'Admin GAS5', password: 'PasswordKuat123' },
+  });
+  assert.equal(setupRes.status, 201);
+  const adminToken = setupRes.data.token as string;
+
+  const tplRes = await ctx.req('/sheets/apps-script-template', { token: adminToken });
+  const scriptCode = String(tplRes.data.scriptCode || '');
+  const syncToken = String(tplRes.data.syncToken || '');
+
+  const master = await ctx.req('/master/all', { token: adminToken });
+  const rackId = master.data.racks[0].id as number;
+  const siswaType = master.data.member_types.find((mt: any) => mt.code === 'SISWA');
+  const kelas = master.data.classes[0];
+
+  await ctx.req('/members', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      member_number: 'ANG-G5-001',
+      full_name: 'Zaki GAS5Test',
+      member_type_id: siswaType.id,
+      class_id: kelas.id,
+      status: 'AKTIF',
+    },
+  });
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'Struktur Data Cepat',
+      author: 'Dr. Andi',
+      ddc_class: '005',
+      copies: [{ accession_number: 'G5-001', rack_id: rackId }],
+    },
+  });
+
+  const sheetData: Record<string, string[][]> = {};
+  const maxRowsByTab: Record<string, number> = {};
+  const maxColsByTab: Record<string, number> = {};
+  const propsStore: Record<string, string> = {
+    SIPUS_SYNC_TOKEN: syncToken,
+    SIPUS_APP_URL: 'https://sipus.example.org',
+    SIPUS_TRIGGERS_INSTALLED: '1',
+    SIPUS_TRIGGERS_VERIFIED_MS: String(Date.now()),
+  };
+  const cacheStore: Record<string, string> = {};
+  let lockCount = 0;
+  let lockHeld = false;
+  const opsLog: string[] = [];
+  let webhookSawLockHeld: boolean | null = null;
+  let webhookCalls = 0;
+
+  const ensureTab = (name: string) => {
+    if (!sheetData[name]) {
+      sheetData[name] = [];
+      maxRowsByTab[name] = 1;
+      maxColsByTab[name] = 1;
+    }
+  };
+  const makeSheet = (name: string) => ({
+    getName: () => name,
+    getLastRow: () => (sheetData[name] || []).length,
+    getLastColumn: () => (sheetData[name] || []).reduce((m, r) => Math.max(m, r.length), 0),
+    getMaxRows: () => maxRowsByTab[name] ?? 1,
+    getMaxColumns: () => maxColsByTab[name] ?? 1,
+    insertRowsAfter: (_after: number, count: number) => {
+      opsLog.push(`${name}.insertRowsAfter(${count})`);
+      maxRowsByTab[name] = (maxRowsByTab[name] ?? 1) + count;
+    },
+    insertColumnsAfter: (_after: number, count: number) => {
+      opsLog.push(`${name}.insertColumnsAfter(${count})`);
+      maxColsByTab[name] = (maxColsByTab[name] ?? 1) + count;
+    },
+    getDataRange: () => ({
+      getDisplayValues: () => {
+        const d = sheetData[name] || [];
+        if (d.length === 0) return [['']];
+        const maxC = d.reduce((m, r) => Math.max(m, r.length), 0);
+        return d.map((r) => {
+          const out = r.slice();
+          while (out.length < maxC) out.push('');
+          return out;
+        });
+      },
+    }),
+    getRange: (r: number, c: number, nr: number, nc: number) => {
+      const rng = {
+        setNumberFormat: () => rng,
+        setValues: (vals: any[][]) => {
+          ensureTab(name);
+          const endR = r - 1 + nr;
+          const endC = c - 1 + nc;
+          if (endR > (maxRowsByTab[name] ?? 1)) {
+            throw new Error(`Out of bounds rows on ${name}: ${endR} > ${maxRowsByTab[name]}`);
+          }
+          if (endC > (maxColsByTab[name] ?? 1)) {
+            throw new Error(`Out of bounds cols on ${name}: ${endC} > ${maxColsByTab[name]}`);
+          }
+          const d = sheetData[name];
+          while (d.length < endR) d.push([]);
+          for (let i = 0; i < nr; i++) {
+            while (d[r - 1 + i].length < endC) d[r - 1 + i].push('');
+            for (let j = 0; j < nc; j++) {
+              d[r - 1 + i][c - 1 + j] = vals[i][j] == null ? '' : String(vals[i][j]);
+            }
+          }
+          return rng;
+        },
+        clearContent: () => rng,
+        clearDataValidations: () => {
+          opsLog.push(`${name}.clearDataValidations`);
+          return rng;
+        },
+        setDataValidation: () => {
+          opsLog.push(`${name}.setDataValidation`);
+          return rng;
+        },
+        setBackground: () => rng,
+        setFontColor: () => rng,
+        setFontWeight: () => rng,
+        setVerticalAlignment: () => rng,
+      };
+      return rng;
+    },
+    clearContents: () => {
+      sheetData[name] = [];
+    },
+    setFrozenRows: () => {
+      opsLog.push(`${name}.setFrozenRows`);
+    },
+    autoResizeColumns: () => {
+      opsLog.push(`${name}.autoResizeColumns`);
+    },
+  });
+
+  const ss = {
+    getId: () => 'gas5_sheet_001',
+    getUrl: () => 'https://docs.google.com/spreadsheets/d/gas5_sheet_001/edit',
+    getName: () => 'SIPUS GAS5',
+    getSheets: () => Object.keys(sheetData).map(makeSheet),
+    getSheetByName: (n: string) => (sheetData[n] ? makeSheet(n) : null),
+    insertSheet: (n: string) => {
+      ensureTab(n);
+      maxRowsByTab[n] = 100;
+      maxColsByTab[n] = 26;
+      return makeSheet(n);
+    },
+  };
+
+  const sandbox: any = {
+    console, JSON, Date, Object, Array, String, Number, Boolean, Math, RegExp, Error,
+    Logger: { log: () => {} },
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => ss,
+      flush: () => {},
+      newDataValidation: () => {
+        const b = { requireValueInList: () => b, setAllowInvalid: () => b, build: () => ({}) };
+        return b;
+      },
+    },
+    PropertiesService: {
+      getScriptProperties: () => ({
+        getProperties: () => ({ ...propsStore }),
+        getProperty: (k: string) => propsStore[k] ?? null,
+        setProperty: (k: string, v: string) => {
+          propsStore[k] = String(v);
+        },
+        setProperties: (obj: Record<string, string>) => {
+          Object.assign(propsStore, obj);
+        },
+      }),
+    },
+    CacheService: {
+      getScriptCache: () => ({
+        get: (k: string) => cacheStore[k] ?? null,
+        put: (k: string, v: string) => {
+          cacheStore[k] = String(v);
+        },
+        remove: (k: string) => {
+          delete cacheStore[k];
+        },
+      }),
+    },
+    LockService: {
+      getScriptLock: () => ({
+        waitLock: () => {
+          lockCount++;
+          lockHeld = true;
+        },
+        tryLock: () => {
+          lockCount++;
+          lockHeld = true;
+          return true;
+        },
+        releaseLock: () => {
+          lockHeld = false;
+        },
+      }),
+    },
+    UrlFetchApp: {
+      fetch: () => {
+        webhookCalls++;
+        webhookSawLockHeld = lockHeld;
+        return {
+          getResponseCode: () => 200,
+          getContentText: () => JSON.stringify({ ok: true }),
+        };
+      },
+    },
+    Utilities: {
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
+      Charset: { UTF_8: 'UTF_8' },
+      computeDigest: (_alg: string, str: string) => {
+        const buf = cryptoMod.createHash('sha256').update(str, 'utf8').digest();
+        return Array.from(buf).map((b) => (b > 127 ? b - 256 : b));
+      },
+      sleep: () => {},
+    },
+    ContentService: {
+      MimeType: { JSON: 'application/json' },
+      createTextOutput: (txt: string) => ({ _txt: txt, setMimeType: () => ({ _txt: txt }) }),
+    },
+    ScriptApp: { getProjectTriggers: () => [] },
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(scriptCode, sandbox);
+
+  const gas5Url = 'https://script.google.com/macros/s/sipus-gas5-vm/exec';
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr === gas5Url) {
+      const out = sandbox.doPost({ postData: { contents: String(init?.body || '{}') } });
+      return new Response(out._txt, { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return origFetch(input as any, init);
+  }) as typeof fetch;
+
+  // 1) Read-only ping & pull must NOT acquire ScriptLock
+  lockCount = 0;
+  const pingOut = JSON.parse(sandbox.doPost({ postData: { contents: JSON.stringify({ action: 'ping', token: syncToken }) } })._txt);
+  assert.equal(pingOut.ok, true);
+  assert.equal(pingOut.schemaVersion, '2026.12-GAS5');
+  assert.equal(lockCount, 0, 'ping must not acquire ScriptLock');
+
+  const pullOut = JSON.parse(
+    sandbox.doPost({ postData: { contents: JSON.stringify({ action: 'pull', token: syncToken, tabs: ['Sirkulasi'] }) } })._txt
+  );
+  assert.equal(pullOut.ok, true);
+  assert.equal(lockCount, 0, 'pull must not acquire ScriptLock');
+
+  // 2) Connect & push initial data
+  const connRes = await ctx.req('/sheets/connect-apps-script', {
+    method: 'POST',
+    token: adminToken,
+    body: { url: gas5Url, mode: 'push' },
+  });
+  assert.equal(connRes.status, 200);
+  const stRes = await ctx.req('/sheets/status', { token: adminToken });
+  assert.equal(stRes.data.appsScriptSchemaVersion, '2026.12-GAS5');
+  assert.equal(stRes.data.scriptUpdateAvailable, false);
+
+  // Simulate user having trimmed Sirkulasi & Kunjungan to literally 1 header row + cleared SIPUS_HDR_* props
+  maxRowsByTab.Sirkulasi = 1;
+  maxColsByTab.Sirkulasi = sheetData.Sirkulasi[0].length;
+  maxRowsByTab.Kunjungan = 1;
+  maxColsByTab.Kunjungan = sheetData.Kunjungan[0].length;
+  for (const k of Object.keys(propsStore)) {
+    if (k.startsWith('SIPUS_HDR_') || k.startsWith('SIPUS_VROWS_')) delete propsStore[k];
+  }
+
+  // 3) Borrow must succeed inline, auto-expand header-only sheets, skip patch restyling, and persist loan + copy + visit
+  opsLog.length = 0;
+  const borrowRes = await ctx.req('/circulation/borrow', {
+    method: 'POST',
+    token: adminToken,
+    body: { member_number: 'ANG-G5-001', accession_number: 'G5-001', notes: 'Uji GAS5' },
+  });
+  assert.equal(borrowRes.status, 201);
+  assert.equal(borrowRes.data.sheetsSync?.synced, true, 'Borrow must sync inline');
+  assert.equal(sheetData.Sirkulasi.length, 2, 'Sirkulasi must contain header + borrowed loan');
+  assert.equal(sheetData.Sirkulasi[1][1], borrowRes.data.loan.loan_code);
+  assert.equal(sheetData.Sirkulasi[1][10], 'DIPINJAM');
+  assert.equal(sheetData.Kunjungan.length, 2, 'Kunjungan must record auto visit');
+  assert.equal(sheetData.Eksemplar[1][9], 'DIPINJAM');
+  assert.ok(opsLog.some((o) => o.startsWith('Sirkulasi.insertRowsAfter')), 'Must auto-expand header-only Sirkulasi');
+  assert.ok(!opsLog.some((o) => o.includes('autoResizeColumns')), 'Patch push must not call autoResizeColumns');
+  assert.ok(!opsLog.some((o) => o.includes('clearDataValidations')), 'Patch push must not clearDataValidations');
+  assert.ok(!opsLog.some((o) => o.includes('setDataValidation')), 'Patch push must not call setDataValidation');
+  assert.ok(!opsLog.some((o) => o.includes('setFrozenRows')), 'Patch push must not call setFrozenRows');
+
+  // 4) Subsequent full auto-sync pull must keep loan & DIPINJAM intact
+  const syncRes = await ctx.req('/sheets/sync-auto', { method: 'POST', token: adminToken });
+  assert.equal(syncRes.status, 200);
+  const loansAfter = await ctx.req('/circulation/loans', { token: adminToken });
+  assert.ok((loansAfter.data.items || []).some((l: any) => l.loan_code === borrowRes.data.loan.loan_code && l.status === 'DIPINJAM'));
+
+  // 5) onSipusSheetEdit skips internal writes; notifySipusServer_ never holds ScriptLock across UrlFetchApp.fetch
+  cacheStore.SIPUS_INTERNAL_WRITE = '1';
+  webhookCalls = 0;
+  sandbox.onSipusSheetEdit({ range: { getSheet: () => ({ getName: () => 'Sirkulasi' }) } });
+  assert.equal(webhookCalls, 0, 'onSipusSheetEdit must ignore internal write echo');
+  delete cacheStore.SIPUS_INTERNAL_WRITE;
+  propsStore.SIPUS_LAST_INTERNAL_WRITE_MS = '0';
+  sandbox.onSipusSheetEdit({ range: { getSheet: () => ({ getName: () => 'Sirkulasi' }) } });
+  assert.equal(webhookCalls, 1);
+  assert.equal(webhookSawLockHeld, false, 'notifySipusServer_ must never hold ScriptLock across UrlFetchApp.fetch');
+
+  // 6) Public unauthenticated /opac/borrow (exact #opac flow) persists directly even with future GAS6 schema version
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token: adminToken,
+    body: {
+      title: 'OPAC Direct Borrow Test',
+      author: 'Bu Sari',
+      ddc_class: '005',
+      copies: [{ accession_number: 'G5-OPAC-001', rack_id: rackId }],
+    },
+  });
+  ctx.db
+    .prepare("UPDATE library_settings SET value = '2026.12-GAS6' WHERE key = 'google_apps_script_schema_version'")
+    .run();
+  const opacBorrowRes = await ctx.req('/opac/borrow', {
+    method: 'POST',
+    body: { member_number: 'ANG-G5-001', accession_number: 'G5-OPAC-001', notes: 'Pinjam dari OPAC' },
+  });
+  assert.equal(opacBorrowRes.status, 201);
+  assert.equal(opacBorrowRes.data.sheetsSync?.synced, true, 'Public OPAC borrow must sync inline via smart_push');
+  assert.ok(
+    sheetData.Sirkulasi.some((r) => r[1] === opacBorrowRes.data.loan.loan_code && r[10] === 'DIPINJAM'),
+    'OPAC borrow loan must be persisted in Sirkulasi sheet'
+  );
+  assert.ok(
+    sheetData.Eksemplar.some((r) => r[2] === 'G5-OPAC-001' && r[9] === 'DIPINJAM'),
+    'OPAC borrow copy must be marked DIPINJAM in Eksemplar sheet'
+  );
 });
 
 

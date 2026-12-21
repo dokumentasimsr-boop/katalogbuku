@@ -620,7 +620,10 @@ export function OpacPage({
     if (!selectedBook || !selectedBorrower || !selectedAccession) return;
     setSubmittingLoan(true);
     try {
-      const res = await apiRequest<{ loan: LoanRecord }>('/opac/borrow', {
+      const res = await apiRequest<{
+        loan: LoanRecord;
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+      }>('/opac/borrow', {
         method: 'POST',
         json: {
           member_number: selectedBorrower.member_number,
@@ -634,9 +637,17 @@ export function OpacPage({
         member_name: selectedBorrower.full_name,
         accession_number: selectedAccession,
       });
-      showToast(
-        `Berhasil dipinjam oleh ${selectedBorrower.full_name} (${res.loan.loan_code}). Jatuh tempo: ${res.loan.due_date}.`
-      );
+      const baseMsg = `Berhasil dipinjam oleh ${selectedBorrower.full_name} (${res.loan.loan_code}). Jatuh tempo: ${res.loan.due_date}.`;
+      if (res.sheetsSync?.connected && res.sheetsSync.synced) {
+        showToast(`${baseMsg} Tersimpan ke Spreadsheet.`);
+      } else if (res.sheetsSync?.connected && !res.sheetsSync.synced) {
+        showToast(
+          `${baseMsg} Menunggu sinkronisasi Spreadsheet${res.sheetsSync.reason ? `: ${res.sheetsSync.reason}` : '.'}`,
+          'info'
+        );
+      } else {
+        showToast(baseMsg);
+      }
       setSelectedBorrower(null);
       setBorrowerQuery('');
       setBorrowerResults([]);
@@ -649,7 +660,9 @@ export function OpacPage({
             }
           : prev
       );
-      setSyncTick((t) => t + 1);
+      if (res.sheetsSync?.synced !== false) {
+        setSyncTick((t) => t + 1);
+      }
       window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'opac-borrow' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses peminjaman.', 'error');

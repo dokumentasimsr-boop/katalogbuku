@@ -154,7 +154,7 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
             return origJson(body);
           }
 
-          const awaitBudgetMs = isServerlessRuntime() ? 10_000 : 6_000;
+          const awaitBudgetMs = isServerlessRuntime() ? 25_000 : 12_000;
           let timer: ReturnType<typeof setTimeout> | null = null;
           const timeoutPromise = new Promise<'timeout'>((resolve) => {
             timer = setTimeout(() => resolve('timeout'), awaitBudgetMs);

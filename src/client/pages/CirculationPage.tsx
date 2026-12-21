@@ -165,7 +165,10 @@ export function CirculationPage() {
     e.preventDefault();
     setBorrowing(true);
     try {
-      const res = await apiRequest<{ loan: LoanItem }>('/circulation/borrow', {
+      const res = await apiRequest<{
+        loan: LoanItem;
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+      }>('/circulation/borrow', {
         method: 'POST',
         json: {
           member_number: memberInput.trim(),
@@ -173,12 +176,21 @@ export function CirculationPage() {
           notes: borrowNotes.trim(),
         },
       });
-      showToast(
-        `Peminjaman ${res.loan.loan_code} berhasil dicatat. Jatuh tempo: ${res.loan.due_date}.`
-      );
+      const baseMsg = `Peminjaman ${res.loan.loan_code} berhasil dicatat. Jatuh tempo: ${res.loan.due_date}.`;
+      if (res.sheetsSync?.connected && res.sheetsSync.synced) {
+        showToast(`${baseMsg} Tersimpan ke Spreadsheet.`);
+      } else if (res.sheetsSync?.connected && !res.sheetsSync.synced) {
+        showToast(
+          `${baseMsg} Menunggu sinkronisasi Spreadsheet${res.sheetsSync.reason ? `: ${res.sheetsSync.reason}` : '.'}`,
+          'info'
+        );
+      } else {
+        showToast(baseMsg);
+      }
       setCopyInput('');
       setBorrowNotes('');
       loadData();
+      window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'circulation-borrow' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses peminjaman.', 'error');
     } finally {

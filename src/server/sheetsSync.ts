@@ -1438,7 +1438,7 @@ export function generateAppsScriptCode(syncToken: string, appUrl = ''): string {
 var SIPUS_SYNC_TOKEN = '${safeToken}';
 var SIPUS_APP_URL = '${safeAppUrl}';
 var SIPUS_AUTO_SYNC_DEFAULT = '1';
-var SIPUS_SCHEMA_VERSION = '2026.12-GAS4';
+var SIPUS_SCHEMA_VERSION = '2026.12-GAS5';
 var SIPUS_TAB_NAMES = [
   'Judul_Koleksi',
   'Eksemplar',
@@ -2000,6 +2000,15 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
           var startRow = Number(chunk.startRow);
           var chunkRows = chunk.rows || [];
           if (!chunkRows.length || startRow < 1) continue;
+          var endRow = startRow + chunkRows.length - 1;
+          var curMaxRows = ptSheet.getMaxRows();
+          if (curMaxRows < endRow) {
+            ptSheet.insertRowsAfter(curMaxRows, endRow - curMaxRows);
+          }
+          var curMaxCols = ptSheet.getMaxColumns();
+          if (curMaxCols < maxCols) {
+            ptSheet.insertColumnsAfter(curMaxCols, maxCols - curMaxCols);
+          }
           var formattedChunk = [];
           for (var ri = 0; ri < chunkRows.length; ri++) {
             var srcRow = chunkRows[ri] || [];
@@ -2024,27 +2033,13 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
           nextMatrix = nextMatrix.slice(0, patch.totalRows);
         }
 
+        // Row-level patches never modify headers; skip expensive restyling, data-validation
+        // clearing, and autoResizeColumns so borrows/mutations persist immediately.
         var ptHeaders = nextMatrix[0] || [];
         var ptHdrKey = 'SIPUS_HDR_' + ptName;
-        var ptVrowsKey = 'SIPUS_VROWS_' + ptName;
         var ptCurHdr = ptHeaders.join('|');
-        var ptPrevHdr = allProps[ptHdrKey] || '';
-        var ptPrevVrows = Number(allProps[ptVrowsKey] || '0') || 0;
-        var ptHdrChanged = ptPrevHdr !== ptCurHdr;
-        var ptNewVrows = applySipusTabFormatting_(
-          ptSheet,
-          ptName,
-          ptHeaders,
-          Math.max(0, nextMatrix.length - 1),
-          ptHdrChanged,
-          ptPrevVrows
-        );
-        if (ptHdrChanged) {
+        if ((allProps[ptHdrKey] || '') !== ptCurHdr) {
           propUpdates[ptHdrKey] = ptCurHdr;
-          hasPropUpdates = true;
-        }
-        if (ptNewVrows !== ptPrevVrows) {
-          propUpdates[ptVrowsKey] = String(ptNewVrows);
           hasPropUpdates = true;
         }
 
@@ -2198,8 +2193,8 @@ function doGet(e) {
 }
 
 function doPost(e) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(12000);
+  var lock = null;
+  var lockAcquired = false;
   try {
     var payload = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     var props = PropertiesService.getScriptProperties();
@@ -2214,14 +2209,36 @@ function doPost(e) {
         cfg.appUrl = cleanedUrl;
       }
     }
-    if (payload.action === 'smart_push') {
-      return jsonOut_(smartPushSipusPayload_(payload, props, allProps, pendingPropUpdates));
-    }
+    // Read-only actions never acquire ScriptLock so background polls cannot stall urgent writes.
     if (payload.action === 'pull') {
       if (Object.keys(pendingPropUpdates).length > 0) {
         props.setProperties(pendingPropUpdates, false);
       }
       return jsonOut_(readAllSipusTabs_(payload.tabs || [], payload.knownRawHashes || null, allProps, payload.skipMeta === true));
+    }
+    if (payload.action === 'ping') {
+      if (Object.keys(pendingPropUpdates).length > 0) {
+        props.setProperties(pendingPropUpdates, false);
+      }
+      var ss = SpreadsheetApp.getActiveSpreadsheet();
+      var trigPing = ensureSipusAutoTriggers_(Boolean(payload.ensureTriggers));
+      return jsonOut_({
+        ok: true,
+        schemaVersion: SIPUS_SCHEMA_VERSION,
+        spreadsheetId: ss.getId(),
+        spreadsheetUrl: ss.getUrl(),
+        title: ss.getName(),
+        appUrl: cfg.appUrl,
+        autoSyncOnChange: cfg.autoSyncOnChange,
+        triggersInstalled: trigPing.installed
+      });
+    }
+    lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    lockAcquired = true;
+    allProps = props.getProperties();
+    if (payload.action === 'smart_push') {
+      return jsonOut_(smartPushSipusPayload_(payload, props, allProps, pendingPropUpdates));
     }
     if (payload.action === 'set_auto_sync') {
       var nextVal = payload.enabled === false ? '0' : '1';
@@ -2254,28 +2271,13 @@ function doPost(e) {
         triggerError: trigInstall.error || ''
       });
     }
-    if (payload.action === 'ping') {
-      if (Object.keys(pendingPropUpdates).length > 0) {
-        props.setProperties(pendingPropUpdates, false);
-      }
-      var ss = SpreadsheetApp.getActiveSpreadsheet();
-      var trigPing = ensureSipusAutoTriggers_(Boolean(payload.ensureTriggers));
-      return jsonOut_({
-        ok: true,
-        schemaVersion: SIPUS_SCHEMA_VERSION,
-        spreadsheetId: ss.getId(),
-        spreadsheetUrl: ss.getUrl(),
-        title: ss.getName(),
-        appUrl: cfg.appUrl,
-        autoSyncOnChange: cfg.autoSyncOnChange,
-        triggersInstalled: trigPing.installed
-      });
-    }
     return jsonOut_(writeSipusPayloadToSheet_(payload, props, allProps, pendingPropUpdates));
   } catch (err) {
     return jsonOut_({ ok: false, error: String(err && err.message ? err.message : err) });
   } finally {
-    lock.releaseLock();
+    if (lockAcquired && lock) {
+      lock.releaseLock();
+    }
   }
 }
 
@@ -2313,10 +2315,13 @@ function notifySipusServer_(mode, meta) {
     return { ok: false, skipped: true, reason: 'URL server masih localhost; hubungkan dari domain publik/Vercel agar Spreadsheet dapat mengirim webhook.' };
   }
 
-  var lock = LockService.getScriptLock();
-  if (!lock.tryLock(10000)) {
+  // Use CacheService debounce instead of holding ScriptLock across UrlFetchApp.fetch(),
+  // preventing self-deadlock when the SIPUS webhook calls back into doPost.
+  var scriptCache = CacheService.getScriptCache();
+  if (scriptCache.get('SIPUS_WEBHOOK_INFLIGHT') === '1') {
     return { ok: true, coalesced: true };
   }
+  scriptCache.put('SIPUS_WEBHOOK_INFLIGHT', '1', 15);
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var endpoint = cfg.appUrl + '/api/sheets/webhook';
@@ -2360,7 +2365,11 @@ function notifySipusServer_(mode, meta) {
     }
     return json;
   } finally {
-    lock.releaseLock();
+    try {
+      scriptCache.remove('SIPUS_WEBHOOK_INFLIGHT');
+    } catch (_rmErr) {
+      // Abaikan bila gagal membersihkan flag cache
+    }
   }
 }
 
@@ -2383,6 +2392,7 @@ function isRecentInternalWrite_() {
 function onSipusSheetEdit(e) {
   try {
     if (!isAutoSyncOnChangeEnabled_()) return;
+    if (isRecentInternalWrite_()) return;
     var sheetName = e && e.range && e.range.getSheet ? e.range.getSheet().getName() : '';
     if (sheetName && !isSipusTabName_(sheetName)) return;
     notifySipusServer_('sync', { changedSheet: sheetName });
@@ -3348,8 +3358,12 @@ function mapRowsToObjects(values: unknown[][] | undefined, expectedHeaders: stri
   return out;
 }
 
-const SMART_PUSH_SCHEMA_VERSIONS = new Set(['2026.12-GAS3', '2026.12-GAS4']);
-const LATEST_APPS_SCRIPT_SCHEMA_VERSION = '2026.12-GAS4';
+const LATEST_APPS_SCRIPT_SCHEMA_VERSION = '2026.12-GAS5';
+
+function parseGasSchemaVersion(version: string): number {
+  const m = String(version || '').match(/-GAS(\d+)$/i);
+  return m ? Number(m[1]) || 0 : 0;
+}
 
 const CANONICAL_TAB_BY_LOWER = new Map<string, SipusTabName>(
   SIPUS_SHEET_TABS.map((t) => [t.toLowerCase(), t])
@@ -5784,8 +5798,9 @@ async function runConflictSafeAutoSyncUnlocked(
       'google_spreadsheet_url',
     ]);
     const remoteSchemaVersion = metaVals.google_apps_script_schema_version || '';
-    const supportsSmartPush = SMART_PUSH_SCHEMA_VERSIONS.has(remoteSchemaVersion);
-    const supportsPatchesAndSkipMeta = remoteSchemaVersion === LATEST_APPS_SCRIPT_SCHEMA_VERSION;
+    const remoteGasNum = parseGasSchemaVersion(remoteSchemaVersion);
+    const supportsSmartPush = remoteGasNum >= 3;
+    const supportsPatchesAndSkipMeta = remoteGasNum >= 4;
     const rawCache = loadRawTabCache(db);
     const allValuesCached = SIPUS_SHEET_TABS.every((tab) => Array.isArray(rawCache.values[tab]));
 
@@ -6503,7 +6518,9 @@ export function startBackgroundSheetsSync(db: DatabaseSync, intervalMs = 15_000)
       nextDelay =
         status.mode === 'service_account'
           ? Math.max(2_000, Math.min(intervalMs, 5_000))
-          : Math.max(4_000, intervalMs);
+          : status.mode === 'apps_script' && status.triggersInstalled
+            ? Math.max(30_000, intervalMs)
+            : Math.max(4_000, intervalMs);
     } catch (err) {
       consecutiveErrors += 1;
       const msg = err instanceof Error ? err.message : 'Sinkronisasi latar gagal.';
