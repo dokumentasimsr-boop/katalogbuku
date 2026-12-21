@@ -3203,19 +3203,80 @@ async function pushTargetUnlocked(
         for (const tab of tabsToPush) {
           partialData[tab] = payloads[tab];
         }
-        const res = await appsScriptFetch(target.url, {
-          action: 'push',
-          schemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
-          token: target.token,
-          ...(appUrl ? { appUrl } : {}),
-          ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
-          data: partialData,
-        });
-        applyAppsScriptMetadata(db, res);
-        if (options?.enableAutoSyncOnChange && res.autoSyncOnChange === true) {
-          inlineEnabledAutoSync = true;
+
+        const metaVals = !options?.forceFull
+          ? getSettingValues(db, [
+              'google_apps_script_schema_version',
+              'google_spreadsheet_id',
+              'google_spreadsheet_url',
+            ])
+          : {};
+        const remoteSchemaVersion = metaVals.google_apps_script_schema_version || '';
+        const remoteGasNum = parseGasSchemaVersion(remoteSchemaVersion);
+
+        let pushedViaSmartPatch = false;
+        if (!options?.forceFull && remoteGasNum >= 4 && !missingTabInSheet) {
+          const rawCache = loadRawTabCache(db);
+          const knownRawHashes: Record<string, string> = {};
+          let allTabsReady = true;
+          for (const tab of tabsToPush) {
+            if (rawCache.hashes[tab] && Array.isArray(rawCache.values[tab])) {
+              knownRawHashes[tab] = rawCache.hashes[tab];
+            } else {
+              allTabsReady = false;
+              break;
+            }
+          }
+          if (allTabsReady) {
+            const patchData: Partial<Record<SipusTabName, Array<Array<string | number>>>> = {};
+            const patches: Partial<Record<SipusTabName, TabRowPatch>> = {};
+            for (const tab of tabsToPush) {
+              const patch = buildTabRowPatch(rawCache.values[tab], payloads[tab]);
+              if (patch) {
+                patches[tab] = patch;
+              } else {
+                patchData[tab] = payloads[tab];
+              }
+            }
+            const skipMeta = Boolean(metaVals.google_spreadsheet_id && metaVals.google_spreadsheet_url);
+            const smartRes = await appsScriptFetch(target.url, {
+              action: 'smart_push',
+              schemaVersion: remoteSchemaVersion,
+              token: target.token,
+              ...(appUrl ? { appUrl } : {}),
+              ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
+              ...(skipMeta ? { skipMeta: true } : {}),
+              tabs: tabsToPush,
+              knownRawHashes,
+              ...(Object.keys(patchData).length > 0 ? { data: patchData } : {}),
+              ...(Object.keys(patches).length > 0 ? { patches } : {}),
+            });
+            applyAppsScriptMetadata(db, smartRes);
+            if (smartRes.mode === 'pushed') {
+              if (options?.enableAutoSyncOnChange && smartRes.autoSyncOnChange === true) {
+                inlineEnabledAutoSync = true;
+              }
+              pendingRawCacheUpdate = { tabs: tabsToPush, partialData, newRawHashes: smartRes.newRawHashes };
+              pushedViaSmartPatch = true;
+            }
+          }
         }
-        pendingRawCacheUpdate = { tabs: tabsToPush, partialData, newRawHashes: res.newRawHashes };
+
+        if (!pushedViaSmartPatch) {
+          const res = await appsScriptFetch(target.url, {
+            action: 'push',
+            schemaVersion: LATEST_APPS_SCRIPT_SCHEMA_VERSION,
+            token: target.token,
+            ...(appUrl ? { appUrl } : {}),
+            ...(options?.enableAutoSyncOnChange ? { enableAutoSyncOnChange: true } : {}),
+            data: partialData,
+          });
+          applyAppsScriptMetadata(db, res);
+          if (options?.enableAutoSyncOnChange && res.autoSyncOnChange === true) {
+            inlineEnabledAutoSync = true;
+          }
+          pendingRawCacheUpdate = { tabs: tabsToPush, partialData, newRawHashes: res.newRawHashes };
+        }
       } else {
         const lastVerified = verifiedTabsCache.get(target.spreadsheetId) || 0;
         if (missingTabInSheet || Date.now() - lastVerified > 10 * 60_000) {

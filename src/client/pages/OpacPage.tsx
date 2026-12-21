@@ -652,6 +652,8 @@ export function OpacPage({
       setBorrowerQuery('');
       setBorrowerResults([]);
       setBorrowNotes('');
+      const borrowedTitleId = selectedBook.id;
+      const borrowedAcc = selectedAccession;
       setSelectedBook((prev) =>
         prev
           ? {
@@ -660,9 +662,26 @@ export function OpacPage({
             }
           : prev
       );
-      if (res.sheetsSync?.synced !== false) {
-        setSyncTick((t) => t + 1);
-      }
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === borrowedTitleId
+            ? { ...item, available_copies: Math.max(0, item.available_copies - 1) }
+            : item
+        )
+      );
+      setAvailableCopies((prev) => {
+        const next = prev.filter((c) => c.accession_number !== borrowedAcc);
+        setSelectedAccession(next[0]?.accession_number || '');
+        return next;
+      });
+      setStats((prev) =>
+        prev
+          ? {
+              ...prev,
+              available_copies: Math.max(0, prev.available_copies - 1),
+            }
+          : prev
+      );
       window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'opac-borrow' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses peminjaman.', 'error');

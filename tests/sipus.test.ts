@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -7118,6 +7119,232 @@ test('Cross-Instance OPAC Borrow Sync Preserves Sirkulasi, Kunjungan, and Eksemp
     gasStore.values.Eksemplar.some((r) => r[2] === 'CROSS-CPY-001' && r[9] === 'DIPINJAM'),
     'CROSS-CPY-001 must remain DIPINJAM after round-trip'
   );
+});
+
+test('GAS5 Conflict Recovery on Borrow, Return & Extend Uses Row-Level smart_push Patches Instead of Full push', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const gasUrl = 'https://script.google.com/macros/s/sipus-gas5-patch-conflict/exec';
+
+  const sheetData: Record<string, unknown[][]> = {};
+  const actionLog: Array<{ action: string; hasPatches: boolean; hasData: boolean; skipMeta: boolean; tabs: string[] }> = [];
+  const hashMatrix = (rows: unknown[][] | undefined) => {
+    const trimmed = (rows || []).slice();
+    while (trimmed.length > 0 && trimmed[trimmed.length - 1].every((c) => String(c ?? '') === '')) trimmed.pop();
+    return crypto.createHash('sha256').update(JSON.stringify(trimmed), 'utf8').digest('hex');
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    const action = String(payload.action || '');
+
+    if (action === 'ping') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_gas5_conflict_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_gas5_conflict_001/edit',
+          title: 'SIPUS GAS5 Conflict Test',
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(sheetData);
+      const known = payload.knownRawHashes || {};
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_gas5_conflict_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_gas5_conflict_001/edit',
+          title: 'SIPUS GAS5 Conflict Test',
+          valueRanges: tabs.map((tab) => {
+            const vals = sheetData[tab] || [];
+            const h = hashMatrix(vals);
+            if (known[tab] && known[tab] === h) {
+              return { range: `${tab}!A:ZZ`, unchanged: true, rawHash: h };
+            }
+            return { range: `${tab}!A:ZZ`, values: vals, rawHash: h };
+          }),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (action === 'smart_push') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : [];
+      const known = payload.knownRawHashes || {};
+      const patches = payload.patches || {};
+      const data = payload.data || {};
+      actionLog.push({
+        action,
+        hasPatches: Object.keys(patches).length > 0,
+        hasData: Object.keys(data).length > 0,
+        skipMeta: payload.skipMeta === true,
+        tabs,
+      });
+
+      let allMatch = true;
+      const valueRanges = tabs.map((tab) => {
+        const vals = sheetData[tab] || [];
+        const h = hashMatrix(vals);
+        if (known[tab] && known[tab] === h) {
+          return { range: `${tab}!A:ZZ`, unchanged: true, rawHash: h };
+        }
+        allMatch = false;
+        return { range: `${tab}!A:ZZ`, values: vals, rawHash: h };
+      });
+      if (!allMatch) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            mode: 'conflict_pull',
+            schemaVersion: '2026.12-GAS5',
+            valueRanges,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const newRawHashes: Record<string, string> = {};
+      for (const [tab, patch] of Object.entries<any>(patches)) {
+        const base = (sheetData[tab] || []).map((r) => r.slice());
+        for (const chunk of patch.ranges || []) {
+          for (let i = 0; i < (chunk.rows || []).length; i++) {
+            base[Number(chunk.startRow) - 1 + i] = chunk.rows[i].slice();
+          }
+        }
+        sheetData[tab] = base.slice(0, patch.totalRows);
+        newRawHashes[tab] = hashMatrix(sheetData[tab]);
+      }
+      for (const [tab, rows] of Object.entries<any>(data)) {
+        sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+        newRawHashes[tab] = hashMatrix(sheetData[tab]);
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'pushed',
+          schemaVersion: '2026.12-GAS5',
+          newRawHashes,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    actionLog.push({
+      action,
+      hasPatches: false,
+      hasData: Object.keys(payload.data || {}).length > 0,
+      skipMeta: payload.skipMeta === true,
+      tabs: Object.keys(payload.data || {}),
+    });
+    const data = payload.data || {};
+    const newRawHashes: Record<string, string> = {};
+    for (const [tab, rows] of Object.entries<any>(data)) {
+      sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+      newRawHashes[tab] = hashMatrix(sheetData[tab]);
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        schemaVersion: '2026.12-GAS5',
+        spreadsheetId: 'sheet_gas5_conflict_001',
+        spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_gas5_conflict_001/edit',
+        title: 'SIPUS GAS5 Conflict Test',
+        newRawHashes,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setup = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adming5c', full_name: 'Admin GAS5 Conflict', password: 'PasswordKuat123' },
+  });
+  const token = setup.data.token as string;
+  const master = await ctx.req('/master/all', { token });
+  const siswaType = master.data.member_types.find((mt: any) => mt.code === 'SISWA');
+
+  await ctx.req('/members', {
+    method: 'POST',
+    token,
+    body: { member_number: 'ANG-PC-001', full_name: 'Siswa Patch', gender: 'P', member_type_id: siswaType.id, status: 'AKTIF' },
+  });
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token,
+    body: {
+      title: 'Buku Patch Konflik',
+      author: 'Pengarang',
+      copies: Array.from({ length: 15 }, (_, i) => ({ accession_number: `PC-${String(i + 1).padStart(3, '0')}` })),
+    },
+  });
+
+  await ctx.req('/sheets/connect-apps-script', { method: 'POST', token, body: { url: gasUrl, mode: 'push' } });
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token });
+
+  // Simulate another Vercel container writing a visit row into Kunjungan BEFORE this container borrows
+  const today = new Date().toISOString().slice(0, 10);
+  sheetData.Kunjungan = [
+    ...sheetData.Kunjungan,
+    ['1', today, '09:00', 'INDIVIDU', 'ANG-PC-001', 'Siswa Lain', '', '1', 'Membaca', 'Vercel Lain', 'P'],
+  ];
+
+  actionLog.length = 0;
+  const borrowRes = await ctx.req('/opac/borrow', {
+    method: 'POST',
+    body: { member_number: 'ANG-PC-001', accession_number: 'PC-001', notes: 'Pinjam saat konflik' },
+  });
+  assert.equal(borrowRes.status, 201);
+  assert.equal(borrowRes.data.sheetsSync?.synced, true);
+  assert.deepEqual(
+    actionLog.map((a) => a.action),
+    ['smart_push', 'smart_push'],
+    'GAS5 conflict recovery must retry via patched smart_push, NEVER full action: push'
+  );
+  assert.equal(actionLog[1].hasPatches, true, 'Conflict recovery smart_push must send row-level patches');
+  assert.equal(actionLog[1].skipMeta, true, 'Conflict recovery smart_push must set skipMeta: true');
+
+  const loanId = borrowRes.data.loan.id as number;
+
+  // Extend loan -> single patched smart_push on Sirkulasi only
+  actionLog.length = 0;
+  const extendRes = await ctx.req(`/circulation/extend/${loanId}`, { method: 'POST', token });
+  assert.equal(extendRes.status, 200);
+  assert.equal(extendRes.data.sheetsSync?.synced, true);
+  assert.deepEqual(actionLog.map((a) => a.action), ['smart_push']);
+  assert.deepEqual(actionLog[0].tabs, ['Sirkulasi']);
+  assert.equal(actionLog[0].hasPatches, true);
+
+  // Return loan -> single patched smart_push on Eksemplar + Sirkulasi only
+  actionLog.length = 0;
+  const returnRes = await ctx.req(`/circulation/return/${loanId}`, {
+    method: 'POST',
+    token,
+    body: { return_date: today, condition: 'BAIK' },
+  });
+  assert.equal(returnRes.status, 200);
+  assert.equal(returnRes.data.sheetsSync?.synced, true);
+  assert.deepEqual(actionLog.map((a) => a.action), ['smart_push']);
+  assert.equal(actionLog[0].hasPatches, true);
+  assert.ok(actionLog[0].tabs.includes('Eksemplar') && actionLog[0].tabs.includes('Sirkulasi'));
 });
 
 

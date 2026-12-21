@@ -85,6 +85,8 @@ export function CirculationPage() {
   const [returnFinePerDay, setReturnFinePerDay] = useState('1000');
   const [returnFineTotal, setReturnFineTotal] = useState('0');
   const [returnFineManual, setReturnFineManual] = useState(false);
+  const [returning, setReturning] = useState(false);
+  const [extendingId, setExtendingId] = useState<number | null>(null);
 
   // Reservation form
   const [resTitleId, setResTitleId] = useState('');
@@ -189,7 +191,6 @@ export function CirculationPage() {
       }
       setCopyInput('');
       setBorrowNotes('');
-      loadData();
       window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'circulation-borrow' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses peminjaman.', 'error');
@@ -240,13 +241,27 @@ export function CirculationPage() {
     setReturnFineManual(false);
   };
 
+  const formatSheetsSyncSuffix = (sync?: { connected?: boolean; synced?: boolean; reason?: string }) => {
+    if (!sync?.connected) return { text: '', level: 'success' as const };
+    if (sync.synced) return { text: ' Tersimpan ke Spreadsheet.', level: 'success' as const };
+    return {
+      text: ` Menunggu sinkronisasi Spreadsheet${sync.reason ? `: ${sync.reason}` : '.'}`,
+      level: 'info' as const,
+    };
+  };
+
   const handleReturn = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!returnTarget) return;
+    if (!returnTarget || returning) return;
+    const targetId = returnTarget.id;
     const rateVal = Math.max(0, Math.round(Number(returnFinePerDay) || 0));
     const totalVal = Math.max(0, Math.round(Number(returnFineTotal) || 0));
+    setReturning(true);
     try {
-      const res = await apiRequest<{ loan: LoanItem }>(`/circulation/return/${returnTarget.id}`, {
+      const res = await apiRequest<{
+        loan: LoanItem;
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+      }>(`/circulation/return/${targetId}`, {
         method: 'POST',
         json: {
           return_date: returnDate,
@@ -257,31 +272,52 @@ export function CirculationPage() {
         },
       });
       const recordedFine = Number(res.loan?.fine_amount || 0);
-      if (returnCondition !== 'BAIK') {
-        showToast(
-          `Pengembalian dicatat bersama register F-04 untuk tindak lanjut kerusakan/hilang${
-            recordedFine > 0 ? ` (Denda: ${formatRupiah(recordedFine)})` : ''
-          }.`
-        );
-      } else if (recordedFine > 0) {
-        showToast(`Buku dikembalikan. Denda keterlambatan tercatat: ${formatRupiah(recordedFine)}.`);
-      } else {
-        showToast('Buku berhasil dikembalikan dan status tersedia kembali.');
-      }
+      const baseMsg =
+        returnCondition !== 'BAIK'
+          ? `Pengembalian dicatat bersama register F-04 untuk tindak lanjut kerusakan/hilang${
+              recordedFine > 0 ? ` (Denda: ${formatRupiah(recordedFine)})` : ''
+            }.`
+          : recordedFine > 0
+            ? `Buku dikembalikan. Denda keterlambatan tercatat: ${formatRupiah(recordedFine)}.`
+            : 'Buku berhasil dikembalikan dan status tersedia kembali.';
+      const syncSuffix = formatSheetsSyncSuffix(res.sheetsSync);
+      showToast(`${baseMsg}${syncSuffix.text}`, syncSuffix.level);
+      setLoans((prev) =>
+        tab === 'active' || tab === 'overdue'
+          ? prev.filter((item) => item.id !== targetId)
+          : prev.map((item) => (item.id === targetId ? { ...item, ...res.loan, is_overdue: false } : item))
+      );
       setReturnTarget(null);
-      loadData();
+      window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'circulation-return' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal memproses pengembalian.', 'error');
+    } finally {
+      setReturning(false);
     }
   };
 
   const handleExtend = async (loan: LoanItem) => {
+    if (extendingId !== null) return;
+    setExtendingId(loan.id);
     try {
-      const res = await apiRequest<{ loan: LoanItem }>(`/circulation/extend/${loan.id}`, { method: 'POST' });
-      showToast(`Pinjaman diperpanjang hingga ${res.loan.due_date}.`);
-      loadData(true);
+      const res = await apiRequest<{
+        loan: LoanItem;
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+      }>(`/circulation/extend/${loan.id}`, { method: 'POST' });
+      const syncSuffix = formatSheetsSyncSuffix(res.sheetsSync);
+      showToast(`Pinjaman diperpanjang hingga ${res.loan.due_date}.${syncSuffix.text}`, syncSuffix.level);
+      setLoans((prev) =>
+        prev.map((item) =>
+          item.id === loan.id
+            ? { ...item, ...res.loan, is_overdue: false, computed_overdue_days: 0, estimated_fine_amount: 0 }
+            : item
+        )
+      );
+      window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'circulation-extend' } }));
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Perpanjangan ditolak.', 'error');
+    } finally {
+      setExtendingId(null);
     }
   };
 
@@ -726,19 +762,21 @@ export function CirculationPage() {
                           <>
                             <button
                               type="button"
+                              disabled={extendingId === l.id || returning}
                               onClick={() => openReturnModal(l)}
-                              className="px-2.5 py-1 text-xs font-medium text-white bg-emerald-700 rounded hover:bg-emerald-800 inline-flex items-center gap-1"
+                              className="px-2.5 py-1 text-xs font-medium text-white bg-emerald-700 rounded hover:bg-emerald-800 disabled:opacity-60 inline-flex items-center gap-1"
                             >
                               <RotateCcw className="w-3 h-3" />
                               <span>Kembali</span>
                             </button>
                             <button
                               type="button"
+                              disabled={extendingId === l.id}
                               onClick={() => handleExtend(l)}
-                              className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 inline-flex items-center gap-1"
+                              className="px-2.5 py-1 text-xs font-medium text-slate-700 border border-slate-300 rounded hover:bg-slate-50 disabled:opacity-60 inline-flex items-center gap-1"
                             >
-                              <CalendarPlus className="w-3 h-3" />
-                              <span>Perpanjang</span>
+                              <CalendarPlus className={`w-3 h-3 ${extendingId === l.id ? 'animate-pulse' : ''}`} />
+                              <span>{extendingId === l.id ? 'Memproses...' : 'Perpanjang'}</span>
                             </button>
                           </>
                         )}
@@ -872,11 +910,20 @@ export function CirculationPage() {
               </div>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                <button type="button" onClick={() => setReturnTarget(null)} className="px-4 py-2 text-xs border rounded-lg">
+                <button
+                  type="button"
+                  disabled={returning}
+                  onClick={() => setReturnTarget(null)}
+                  className="px-4 py-2 text-xs border rounded-lg disabled:opacity-60"
+                >
                   Batal
                 </button>
-                <button type="submit" className="px-4 py-2 text-xs text-white bg-emerald-700 rounded-lg hover:bg-emerald-800">
-                  Simpan Pengembalian
+                <button
+                  type="submit"
+                  disabled={returning}
+                  className="px-4 py-2 text-xs text-white bg-emerald-700 rounded-lg hover:bg-emerald-800 disabled:opacity-60"
+                >
+                  {returning ? 'Menyimpan...' : 'Simpan Pengembalian'}
                 </button>
               </div>
             </form>
