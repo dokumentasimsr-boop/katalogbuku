@@ -29,6 +29,17 @@ import {
   buildSpineLabelsPdfDoc,
   formatSpineLabelParts,
 } from '../src/client/utils/catalogPrintPdf.ts';
+import {
+  buildInventoryLabelsPdfDoc,
+  encodeCode39Bars,
+  formatInventorySourceYear,
+  generateInventoryAssetCode,
+  getInventoryLabelGrid,
+  INVENTORY_LABEL_HEIGHT_MM,
+  INVENTORY_LABEL_WIDTH_MM,
+  type InventoryLabelAsset,
+  type InventoryLabelOptions,
+} from '../src/client/utils/inventoryLabelPdf.ts';
 
 async function startTestServer() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sipus-test-'));
@@ -7345,6 +7356,105 @@ test('GAS5 Conflict Recovery on Borrow, Return & Extend Uses Row-Level smart_pus
   assert.deepEqual(actionLog.map((a) => a.action), ['smart_push']);
   assert.equal(actionLog[0].hasPatches, true);
   assert.ok(actionLog[0].tabs.includes('Eksemplar') && actionLog[0].tabs.includes('Sirkulasi'));
+});
+
+test('37. Sarpras Label Inventaris 7 × 3,5 cm: Geometry, Code Generator, Code-39, and Single/A4 PDF Output', async () => {
+  // Exact physical label size (7 x 3.5 cm landscape)
+  assert.equal(INVENTORY_LABEL_WIDTH_MM, 70);
+  assert.equal(INVENTORY_LABEL_HEIGHT_MM, 35);
+
+  const landscapeGrid = getInventoryLabelGrid('landscape');
+  assert.equal(landscapeGrid.cols, 4);
+  assert.equal(landscapeGrid.rows, 5);
+  assert.equal(landscapeGrid.perPage, 20);
+  assert.ok(landscapeGrid.marginX >= 0 && landscapeGrid.marginY >= 0);
+
+  const portraitGrid = getInventoryLabelGrid('portrait');
+  assert.equal(portraitGrid.cols, 2);
+  assert.equal(portraitGrid.rows, 7);
+  assert.equal(portraitGrid.perPage, 14);
+  assert.ok(portraitGrid.marginX >= 0 && portraitGrid.marginY >= 0);
+
+  // Funding source & year formatting without duplicate year
+  assert.equal(formatInventorySourceYear('Dana BOS', '2026-02-10'), 'Dana BOS - Th. 2026');
+  assert.equal(formatInventorySourceYear('Hibah Yayasan 2025', '2025-05-01'), 'Hibah Yayasan 2025');
+  assert.equal(formatInventorySourceYear('', '2026-01-01'), 'Th. 2026');
+
+  // Structured asset code auto-increment
+  const nextCode = generateInventoryAssetCode({
+    unitCode: 'PERPUS',
+    roomCode: 'R-01',
+    typeCode: 'RAK',
+    year: '2026',
+    existingCodes: ['PERPUS/R-01/RAK/001/2026'],
+  });
+  assert.equal(nextCode, 'PERPUS/R-01/RAK/002/2026');
+
+  // Code-39 encoder supports slash-delimited asset codes
+  const encoded = encodeCode39Bars('PERPUS/R-01/RAK/001/2026');
+  assert.equal(encoded.text, 'PERPUS/R-01/RAK/001/2026');
+  assert.ok(encoded.bars.length > 20 && encoded.totalUnits > 50);
+
+  const mkAsset = (i: number): InventoryLabelAsset => ({
+    id: i,
+    asset_code: `PERPUS/R-01/RAK/${String(i).padStart(3, '0')}/2026`,
+    name: i === 1 ? 'Rak Buku Besi 5 Susun' : `Meja Baca Kayu #${i}`,
+    category: 'Perabot',
+    location: 'Ruang Baca Utama',
+    acquired_date: '2026-01-15',
+    condition: 'BAIK',
+    funding_source: 'Dana BOS',
+    notes: '120x40x200 cm',
+  });
+
+  const baseOpts: InventoryLabelOptions = {
+    paperMode: 'single',
+    a4Orientation: 'landscape',
+    headerLine1: 'INVENTARIS SARPRAS PERPUSTAKAAN',
+    headerLine2: 'SMP IT ALBASHIROH TUREN',
+    logoDataUrl: '',
+    showLogo: true,
+    codeType: 'qr',
+    codePosition: 'right',
+    showLocation: true,
+    showNotes: true,
+    showCutGuides: true,
+    theme: 'emerald',
+    copiesPerAsset: 1,
+  };
+
+  // Single sticker mode (70 x 35 mm exact page size)
+  const twoAssets = [mkAsset(1), mkAsset(2)];
+  const singleDoc = await buildInventoryLabelsPdfDoc(twoAssets, { ...baseOpts, paperMode: 'single' });
+  assert.equal(singleDoc.getNumberOfPages(), 2);
+  assert.ok(Math.abs(singleDoc.internal.pageSize.getWidth() - 70) < 0.2);
+  assert.ok(Math.abs(singleDoc.internal.pageSize.getHeight() - 35) < 0.2);
+
+  // A4 landscape mode: 21 stickers -> 2 pages (20 + 1)
+  const twentyOneAssets = Array.from({ length: 21 }, (_, idx) => mkAsset(idx + 1));
+  const a4LandscapeDoc = await buildInventoryLabelsPdfDoc(twentyOneAssets, {
+    ...baseOpts,
+    paperMode: 'a4',
+    a4Orientation: 'landscape',
+    codeType: 'qr',
+  });
+  assert.equal(a4LandscapeDoc.getNumberOfPages(), 2);
+  assert.ok(Math.abs(a4LandscapeDoc.internal.pageSize.getWidth() - 297) < 0.5);
+  assert.ok(Math.abs(a4LandscapeDoc.internal.pageSize.getHeight() - 210) < 0.5);
+
+  // A4 portrait mode with barcode on the left: 15 stickers -> 2 pages (14 + 1)
+  const fifteenAssets = Array.from({ length: 15 }, (_, idx) => mkAsset(idx + 1));
+  const a4PortraitDoc = await buildInventoryLabelsPdfDoc(fifteenAssets, {
+    ...baseOpts,
+    paperMode: 'a4',
+    a4Orientation: 'portrait',
+    codeType: 'barcode',
+    codePosition: 'left',
+    theme: 'mono',
+  });
+  assert.equal(a4PortraitDoc.getNumberOfPages(), 2);
+  assert.ok(Math.abs(a4PortraitDoc.internal.pageSize.getWidth() - 210) < 0.5);
+  assert.ok(Math.abs(a4PortraitDoc.internal.pageSize.getHeight() - 297) < 0.5);
 });
 
 
