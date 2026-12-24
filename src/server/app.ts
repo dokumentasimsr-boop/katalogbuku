@@ -103,16 +103,20 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
 
     if (shouldAutoPushMutation(method, reqPath)) {
       const isRapidScan = reqPath.includes('/stock-opnames/') && reqPath.endsWith('/scan');
-      const registerWaitUntil = (p: Promise<unknown>) => {
+      const registerWaitUntil = (p: Promise<unknown>): boolean => {
         const requestContext = (
           globalThis as Record<symbol, { get?: () => { waitUntil?: (promise: Promise<unknown>) => void } }>
         )[Symbol.for('@vercel/request-context')]?.get?.();
         if (typeof requestContext?.waitUntil === 'function') {
           requestContext.waitUntil(p);
+          return true;
         }
+        return false;
       };
 
-      const startMutationSync = (dispatchState?: ReturnType<typeof getSheetsDispatchState>) => {
+      const startMutationSync = (
+        dispatchState?: ReturnType<typeof getSheetsDispatchState>
+      ): { promise: Promise<Awaited<ReturnType<typeof syncMutationToSheetsNow>>>; hasWaitUntil: boolean } => {
         const syncPromise = syncMutationToSheetsNow(db, 'auto-mutation', googleToken || undefined, {
           changedTabsOnly: true,
           dispatchState,
@@ -126,8 +130,8 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
             reason: err instanceof Error ? err.message : 'Gagal menyinkronkan ke Spreadsheet.',
           };
         });
-        registerWaitUntil(syncPromise);
-        return syncPromise;
+        const hasWaitUntil = registerWaitUntil(syncPromise);
+        return { promise: syncPromise, hasWaitUntil };
       };
 
       if (!isRapidScan) {
@@ -148,13 +152,17 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
           }
 
           res.locals.sheetsAutoSyncHandled = true;
-          const syncPromise = startMutationSync(st);
+          const { promise: syncPromise, hasWaitUntil } = startMutationSync(st);
           const shouldAwaitNetwork = st.autoSync && (!st.requiresGoogleLogin || Boolean(googleToken));
           if (!shouldAwaitNetwork) {
             return origJson(body);
           }
 
-          const awaitBudgetMs = isServerlessRuntime() ? 25_000 : 12_000;
+          // When the runtime keeps background promises alive (standard Node server or Vercel waitUntil),
+          // return promptly after a short 250ms grace window so user saves feel instant while the push
+          // finishes immediately in the background. Only block up to 25s on serverless without waitUntil.
+          const canFlushInBackground = !isServerlessRuntime() || hasWaitUntil;
+          const awaitBudgetMs = canFlushInBackground ? 250 : 25_000;
           let timer: ReturnType<typeof setTimeout> | null = null;
           const timeoutPromise = new Promise<'timeout'>((resolve) => {
             timer = setTimeout(() => resolve('timeout'), awaitBudgetMs);
@@ -175,7 +183,13 @@ export function createSipusApp(db: DatabaseSync, options?: { backupDir?: string 
             if (canAttachSync && result === 'timeout') {
               origJson({
                 ...(body as Record<string, unknown>),
-                sheetsSync: { connected: true, synced: false, queued: true, mode: 'none' },
+                sheetsSync: {
+                  connected: true,
+                  synced: false,
+                  queued: true,
+                  background: canFlushInBackground,
+                  mode: 'none',
+                },
               });
               return;
             }

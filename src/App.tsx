@@ -234,7 +234,7 @@ function SipusRoot() {
 
     const onMutationCompleted = (ev: Event) => {
       const detail = (ev as CustomEvent<{
-        sheetsSync?: { synced?: boolean };
+        sheetsSync?: { synced?: boolean; background?: boolean };
         sheetsStatus?: SheetsStatusData;
       }>)?.detail;
       if (detail?.sheetsStatus) {
@@ -251,6 +251,13 @@ function SipusRoot() {
         return;
       }
       if (detail?.sheetsSync?.synced) return;
+      if (detail?.sheetsSync?.background) {
+        if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);
+        mutationTimerRef.current = window.setTimeout(() => {
+          refreshSheetsStatus();
+        }, 2500);
+        return;
+      }
       if (curStatus.requiresGoogleLogin) {
         if (!getGoogleAccessToken()) return;
         if (mutationTimerRef.current) window.clearTimeout(mutationTimerRef.current);

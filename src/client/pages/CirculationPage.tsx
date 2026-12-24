@@ -169,7 +169,7 @@ export function CirculationPage() {
     try {
       const res = await apiRequest<{
         loan: LoanItem;
-        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; background?: boolean; reason?: string };
       }>('/circulation/borrow', {
         method: 'POST',
         json: {
@@ -181,6 +181,8 @@ export function CirculationPage() {
       const baseMsg = `Peminjaman ${res.loan.loan_code} berhasil dicatat. Jatuh tempo: ${res.loan.due_date}.`;
       if (res.sheetsSync?.connected && res.sheetsSync.synced) {
         showToast(`${baseMsg} Tersimpan ke Spreadsheet.`);
+      } else if (res.sheetsSync?.connected && res.sheetsSync.background) {
+        showToast(`${baseMsg} Sedang disinkronkan ke Spreadsheet.`);
       } else if (res.sheetsSync?.connected && !res.sheetsSync.synced) {
         showToast(
           `${baseMsg} Menunggu sinkronisasi Spreadsheet${res.sheetsSync.reason ? `: ${res.sheetsSync.reason}` : '.'}`,
@@ -241,9 +243,15 @@ export function CirculationPage() {
     setReturnFineManual(false);
   };
 
-  const formatSheetsSyncSuffix = (sync?: { connected?: boolean; synced?: boolean; reason?: string }) => {
+  const formatSheetsSyncSuffix = (sync?: {
+    connected?: boolean;
+    synced?: boolean;
+    background?: boolean;
+    reason?: string;
+  }) => {
     if (!sync?.connected) return { text: '', level: 'success' as const };
     if (sync.synced) return { text: ' Tersimpan ke Spreadsheet.', level: 'success' as const };
+    if (sync.background) return { text: ' Sedang disinkronkan ke Spreadsheet.', level: 'success' as const };
     return {
       text: ` Menunggu sinkronisasi Spreadsheet${sync.reason ? `: ${sync.reason}` : '.'}`,
       level: 'info' as const,
@@ -260,7 +268,7 @@ export function CirculationPage() {
     try {
       const res = await apiRequest<{
         loan: LoanItem;
-        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; background?: boolean; reason?: string };
       }>(`/circulation/return/${targetId}`, {
         method: 'POST',
         json: {
@@ -302,7 +310,7 @@ export function CirculationPage() {
     try {
       const res = await apiRequest<{
         loan: LoanItem;
-        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; background?: boolean; reason?: string };
       }>(`/circulation/extend/${loan.id}`, { method: 'POST' });
       const syncSuffix = formatSheetsSyncSuffix(res.sheetsSync);
       showToast(`Pinjaman diperpanjang hingga ${res.loan.due_date}.${syncSuffix.text}`, syncSuffix.level);

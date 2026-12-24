@@ -7470,6 +7470,160 @@ test('37. Sarpras Label Inventaris 7 × 3,5 cm: Geometry, Code Generator, Code-3
   assert.ok(withLogoDoc.output('arraybuffer').byteLength > 10_000);
 });
 
+test('38. Fast Non-Blocking Save: Slow Apps Script Responds Quickly While Background Sync Persists Safely', async (t) => {
+  const ctx = await startTestServer();
+  const origFetch = globalThis.fetch;
+  const gasUrl = 'https://script.google.com/macros/s/sipus-fast-save-test/exec';
+  const sheetData: Record<string, string[][]> = {};
+  let smartPushDelayMs = 0;
+
+  const hashMatrix = (rows: unknown[][] | undefined) => {
+    const trimmed = (rows || []).slice();
+    while (trimmed.length > 0 && trimmed[trimmed.length - 1].every((c) => String(c ?? '') === '')) trimmed.pop();
+    return crypto.createHash('sha256').update(JSON.stringify(trimmed), 'utf8').digest('hex');
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) {
+      return origFetch(input, init);
+    }
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'ping') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_fast_save_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_fast_save_001/edit',
+          title: 'SIPUS Fast Save',
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(sheetData);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_fast_save_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_fast_save_001/edit',
+          title: 'SIPUS Fast Save',
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: sheetData[tab] || [],
+            rawHash: hashMatrix(sheetData[tab]),
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'smart_push') {
+      if (smartPushDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, smartPushDelayMs));
+      }
+      const newRawHashes: Record<string, string> = {};
+      for (const [tab, patch] of Object.entries<any>(payload.patches || {})) {
+        const next = (sheetData[tab] || []).map((r) => r.slice());
+        for (const chunk of patch.ranges || []) {
+          for (let i = 0; i < chunk.rows.length; i++) {
+            next[chunk.startRow - 1 + i] = chunk.rows[i].map((c: unknown) => (c == null ? '' : String(c)));
+          }
+        }
+        sheetData[tab] = next;
+        newRawHashes[tab] = hashMatrix(next);
+      }
+      for (const [tab, rows] of Object.entries<any>(payload.data || {})) {
+        sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+        newRawHashes[tab] = hashMatrix(sheetData[tab]);
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          mode: 'pushed',
+          schemaVersion: '2026.12-GAS5',
+          newRawHashes,
+          syncedAt: new Date().toISOString(),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const newRawHashes: Record<string, string> = {};
+    for (const [tab, rows] of Object.entries<any>(payload.data || {})) {
+      sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+      newRawHashes[tab] = hashMatrix(sheetData[tab]);
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        schemaVersion: '2026.12-GAS5',
+        spreadsheetId: 'sheet_fast_save_001',
+        spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_fast_save_001/edit',
+        title: 'SIPUS Fast Save',
+        newRawHashes,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setup = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'adminfast', full_name: 'Admin Fast', password: 'PasswordKuat123' },
+  });
+  const token = setup.data.token as string;
+  const master = await ctx.req('/master/all', { token });
+  const siswaType = master.data.member_types.find((mt: any) => mt.code === 'SISWA');
+
+  await ctx.req('/members', {
+    method: 'POST',
+    token,
+    body: { member_number: 'ANG-FS-001', full_name: 'Siswa Cepat', gender: 'L', member_type_id: siswaType.id, status: 'AKTIF' },
+  });
+  await ctx.req('/catalog/titles', {
+    method: 'POST',
+    token,
+    body: { title: 'Buku Cepat', author: 'Pengarang', copies: [{ accession_number: 'FS-001' }] },
+  });
+  await ctx.req('/sheets/connect-apps-script', { method: 'POST', token, body: { url: gasUrl, mode: 'push' } });
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token });
+
+  // Simulate real slow Google Apps Script latency (1.2s)
+  smartPushDelayMs = 1200;
+  const t0 = performance.now();
+  const borrowRes = await ctx.req('/opac/borrow', {
+    method: 'POST',
+    body: { member_number: 'ANG-FS-001', accession_number: 'FS-001', notes: 'Uji cepat' },
+  });
+  const elapsedMs = performance.now() - t0;
+
+  assert.equal(borrowRes.status, 201);
+  assert.ok(elapsedMs < 700, `Expected fast response (<700ms), got ${Math.round(elapsedMs)}ms`);
+  assert.equal(borrowRes.data.sheetsSync?.connected, true);
+  assert.equal(borrowRes.data.sheetsSync?.synced, false);
+  assert.equal(borrowRes.data.sheetsSync?.queued, true);
+  assert.equal(borrowRes.data.sheetsSync?.background, true);
+
+  // Wait for background push to finish and verify Spreadsheet received both Sirkulasi & Eksemplar updates
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.ok(
+    sheetData.Sirkulasi.some((r) => r[1] === borrowRes.data.loan.loan_code && r[10] === 'DIPINJAM'),
+    'Background sync must persist loan row in Sirkulasi'
+  );
+  assert.ok(
+    sheetData.Eksemplar.some((r) => r[2] === 'FS-001' && r[9] === 'DIPINJAM'),
+    'Background sync must mark copy DIPINJAM in Eksemplar'
+  );
+});
+
 
 
 

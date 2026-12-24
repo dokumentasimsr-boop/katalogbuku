@@ -1978,7 +1978,8 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
     }
 
     var cache = CacheService.getScriptCache();
-    cache.put('SIPUS_INTERNAL_WRITE', '1', 25);
+    var writeStartedMs = Date.now();
+    cache.put('SIPUS_INTERNAL_WRITE', '1', 20);
     if (payload.enableAutoSyncOnChange === true && allProps['SIPUS_AUTO_SYNC_ON_CHANGE'] !== '1') {
       propUpdates['SIPUS_AUTO_SYNC_ON_CHANGE'] = '1';
       hasPropUpdates = true;
@@ -1993,7 +1994,14 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
         var ptSheet = sheetByTab[ptName] || findSheetCaseInsensitive_(ss, ptName, sheetCache);
         var ptClean = cleanByTab[ptName];
         var maxCols = patch.totalCols;
+        var prevCleanLen = ptClean.length;
         var nextMatrix = ptClean.slice(0);
+        var curMaxRows = ptSheet.getMaxRows();
+        var curMaxCols = ptSheet.getMaxColumns();
+        if (curMaxCols < maxCols) {
+          ptSheet.insertColumnsAfter(curMaxCols, maxCols - curMaxCols);
+          curMaxCols = maxCols;
+        }
 
         for (var ci = 0; ci < patch.ranges.length; ci++) {
           var chunk = patch.ranges[ci];
@@ -2001,13 +2009,9 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
           var chunkRows = chunk.rows || [];
           if (!chunkRows.length || startRow < 1) continue;
           var endRow = startRow + chunkRows.length - 1;
-          var curMaxRows = ptSheet.getMaxRows();
           if (curMaxRows < endRow) {
             ptSheet.insertRowsAfter(curMaxRows, endRow - curMaxRows);
-          }
-          var curMaxCols = ptSheet.getMaxColumns();
-          if (curMaxCols < maxCols) {
-            ptSheet.insertColumnsAfter(curMaxCols, maxCols - curMaxCols);
+            curMaxRows = endRow;
           }
           var formattedChunk = [];
           for (var ri = 0; ri < chunkRows.length; ri++) {
@@ -2020,10 +2024,12 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
             formattedChunk.push(dstRow);
             nextMatrix[startRow - 1 + ri] = dstRow;
           }
-          ptSheet
-            .getRange(startRow, 1, formattedChunk.length, maxCols)
-            .setNumberFormat('@')
-            .setValues(formattedChunk);
+          var chunkRng = ptSheet.getRange(startRow, 1, formattedChunk.length, maxCols);
+          if (endRow > prevCleanLen) {
+            var fmtStart = Math.max(startRow, prevCleanLen + 1);
+            ptSheet.getRange(fmtStart, 1, endRow - fmtStart + 1, maxCols).setNumberFormat('@');
+          }
+          chunkRng.setValues(formattedChunk);
         }
 
         if (patch.totalRows < ptClean.length) {
@@ -2155,7 +2161,9 @@ function smartPushSipusPayload_(payload, existingProps, existingAllProps, pendin
       }
       return okRes;
     } finally {
-      cache.put('SIPUS_INTERNAL_WRITE', '1', 4);
+      if (Date.now() - writeStartedMs > 10000) {
+        cache.put('SIPUS_INTERNAL_WRITE', '1', 5);
+      }
       if (hasPropUpdates) {
         propUpdates['SIPUS_LAST_INTERNAL_WRITE_MS'] = String(Date.now());
         props.setProperties(propUpdates, false);

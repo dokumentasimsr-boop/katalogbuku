@@ -623,7 +623,7 @@ export function OpacPage({
     try {
       const res = await apiRequest<{
         loan: LoanRecord;
-        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; reason?: string };
+        sheetsSync?: { connected?: boolean; synced?: boolean; queued?: boolean; background?: boolean; reason?: string };
       }>('/opac/borrow', {
         method: 'POST',
         json: {
@@ -641,6 +641,8 @@ export function OpacPage({
       const baseMsg = `Berhasil dipinjam oleh ${selectedBorrower.full_name} (${res.loan.loan_code}). Jatuh tempo: ${res.loan.due_date}.`;
       if (res.sheetsSync?.connected && res.sheetsSync.synced) {
         showToast(`${baseMsg} Tersimpan ke Spreadsheet.`);
+      } else if (res.sheetsSync?.connected && res.sheetsSync.background) {
+        showToast(`${baseMsg} Sedang disinkronkan ke Spreadsheet.`);
       } else if (res.sheetsSync?.connected && !res.sheetsSync.synced) {
         showToast(
           `${baseMsg} Menunggu sinkronisasi Spreadsheet${res.sheetsSync.reason ? `: ${res.sheetsSync.reason}` : '.'}`,
