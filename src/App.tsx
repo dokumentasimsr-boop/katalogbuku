@@ -7,6 +7,7 @@ import {
   subscribeGoogleAuth,
 } from './client/googleAuth.ts';
 import { ROLE_PERMISSIONS, type AuthUser } from './shared/types.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from './shared/branding.ts';
 import { ToastProvider, useToast } from './client/components/ToastContext.tsx';
 import { Layout, type NavKey } from './client/components/Layout.tsx';
 import type { SheetsStatusData } from './client/components/SheetsSyncPanel.tsx';
@@ -36,7 +37,7 @@ function SipusRoot() {
   const [activeNav, setActiveNav] = useState<NavKey>('dashboard');
   const [pendingOpacBookId, setPendingOpacBookId] = useState<number | null>(null);
   const [libraryName, setLibraryName] = useState('Perpustakaan SMP IT Al Bashiroh Turen');
-  const [logoUrl, setLogoUrl] = useState('');
+  const [logoUrl, setLogoUrl] = useState(DEFAULT_LIBRARY_LOGO_URL);
 
   const [googleHasToken, setGoogleHasToken] = useState(false);
   const [sheetsStatus, setSheetsStatus] = useState<SheetsStatusData>({
@@ -69,7 +70,7 @@ function SipusRoot() {
     apiRequest<{ profile: { nama_perpustakaan: string; logo_data_url: string } }>('/opac/profile')
       .then((res) => {
         if (res.profile?.nama_perpustakaan) setLibraryName(res.profile.nama_perpustakaan);
-        setLogoUrl(res.profile?.logo_data_url || '');
+        setLogoUrl(res.profile?.logo_data_url || DEFAULT_LIBRARY_LOGO_URL);
       })
       .catch(() => {});
   }, []);
@@ -421,6 +422,7 @@ function SipusRoot() {
     return (
       <AuthPage
         needsSetup={needsSetup}
+        logoUrl={logoUrl}
         onSuccess={handleAuthSuccess}
         onBackToOpac={() => setViewMode('opac')}
       />

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Plus, Printer, Sparkles, Wrench } from 'lucide-react';
 import { apiRequest } from '../api.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { InventoryLabelPrintModal } from '../components/InventoryLabelPrintModal.tsx';
 import { StatusText } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/ToastContext.tsx';
@@ -51,7 +52,7 @@ export function InventoryPage() {
   const [labelModalInitialMode, setLabelModalInitialMode] = useState<InventoryLabelPaperMode>('a4');
   const [profileMeta, setProfileMeta] = useState<{ schoolName: string; logoDataUrl: string }>({
     schoolName: 'SMP IT ALBASHIROH TUREN',
-    logoDataUrl: '',
+    logoDataUrl: DEFAULT_LIBRARY_LOGO_URL,
   });
   const [codeUnit, setCodeUnit] = useState('PERPUS');
   const [codeRoom, setCodeRoom] = useState('R-01');
@@ -94,7 +95,7 @@ export function InventoryPage() {
     apiRequest<{ profile?: { nama_sekolah?: string; logo_data_url?: string } }>('/opac/profile')
       .then((res) => {
         const namaSekolah = res.profile?.nama_sekolah?.trim();
-        const logoUrl = res.profile?.logo_data_url?.trim() || '';
+        const logoUrl = res.profile?.logo_data_url?.trim() || DEFAULT_LIBRARY_LOGO_URL;
         setProfileMeta({
           schoolName: namaSekolah || 'SMP IT ALBASHIROH TUREN',
           logoDataUrl: logoUrl,

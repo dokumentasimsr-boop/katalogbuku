@@ -29,6 +29,7 @@ import {
   type InventoryLabelPaperMode,
   type InventoryLabelTheme,
 } from '../utils/inventoryLabelPdf.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { useToast } from './ToastContext.tsx';
 
 interface InventoryLabelPrintModalProps {
@@ -379,7 +380,7 @@ export function InventoryLabelPrintModal({
       a4Orientation,
       headerLine1: headerLine1.trim() || 'INVENTARIS SARPRAS PERPUSTAKAAN',
       headerLine2: headerLine2.trim() || 'SMP IT ALBASHIROH TUREN',
-      logoDataUrl: logoDataUrl || '',
+      logoDataUrl: logoDataUrl || DEFAULT_LIBRARY_LOGO_URL,
       showLogo,
       codeType,
       codePosition,
@@ -750,6 +751,13 @@ export function InventoryLabelPrintModal({
                 <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
                   <input type="checkbox" checked={showLogo} onChange={(e) => setShowLogo(e.target.checked)} />
                   <span>Logo Sekolah</span>
+                  {showLogo && (
+                    <img
+                      src={labelOptions.logoDataUrl}
+                      alt="Preview Logo"
+                      className="w-5 h-5 rounded object-contain bg-white border border-slate-200 p-[1px]"
+                    />
+                  )}
                 </label>
                 <label className="flex items-center gap-2 text-slate-700 cursor-pointer">
                   <input type="checkbox" checked={showLocation} onChange={(e) => setShowLocation(e.target.checked)} />

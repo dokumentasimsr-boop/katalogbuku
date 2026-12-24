@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import { Lock, UserPlus, ArrowLeft, Eye, EyeOff, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Eye, EyeOff, ShieldCheck } from 'lucide-react';
 import { apiRequest, setInMemoryAuthToken } from '../api.ts';
 import type { AuthUser } from '../../shared/types.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { useToast } from '../components/ToastContext.tsx';
 
 interface AuthPageProps {
   needsSetup: boolean;
+  logoUrl?: string;
   onSuccess: (user: AuthUser) => void;
   onBackToOpac: () => void;
 }
 
-export function AuthPage({ needsSetup, onSuccess, onBackToOpac }: AuthPageProps) {
+export function AuthPage({ needsSetup, logoUrl, onSuccess, onBackToOpac }: AuthPageProps) {
   const { showToast } = useToast();
   const [username, setUsername] = useState('');
   const [fullName, setFullName] = useState('');
@@ -75,10 +77,12 @@ export function AuthPage({ needsSetup, onSuccess, onBackToOpac }: AuthPageProps)
         </button>
 
         <div className="rounded-xl bg-white border border-slate-200 p-6 sm:p-8 shadow-sm">
-          <div className="flex items-center gap-3 mb-5">
-            <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-700 flex items-center justify-center shrink-0">
-              {needsSetup ? <UserPlus className="w-5 h-5" /> : <Lock className="w-5 h-5" />}
-            </div>
+          <div className="flex items-center gap-3.5 mb-5">
+            <img
+              src={logoUrl || DEFAULT_LIBRARY_LOGO_URL}
+              alt="Logo Perpustakaan SMP IT Al Bashiroh Turen"
+              className="w-14 h-14 rounded-xl object-contain bg-white border border-slate-200 p-1 shrink-0 shadow-sm"
+            />
             <div>
               <h1 className="text-xl font-bold text-slate-900">
                 {needsSetup ? 'Setup Awal Super Admin' : 'Masuk Panel Pengelola SIPUS'}

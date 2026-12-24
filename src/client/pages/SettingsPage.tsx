@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Save, Download, RotateCcw, UserPlus, Database, Shield, Trash2 } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import type { AuthUser, LibrarySettingsMap, StaffRole } from '../../shared/types.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { ROLE_LABELS, ROLE_PERMISSIONS } from '../../shared/types.ts';
 import { StatusText } from '../components/StatusBadge.tsx';
 import { ConfirmModal } from '../components/ConfirmModal.tsx';
@@ -311,7 +312,25 @@ export function SettingsPage({ user, onSettingsChanged }: { user: AuthUser; onSe
             </div>
             <div>
               <label className="block font-medium text-slate-700 mb-1">Logo Perpustakaan (PNG/JPG maks 400KB)</label>
-              <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoUpload} className="w-full text-xs" />
+              <div className="flex items-center gap-3">
+                <img
+                  src={settings.logo_data_url || DEFAULT_LIBRARY_LOGO_URL}
+                  alt="Logo Perpustakaan Aktif"
+                  className="w-12 h-12 rounded-lg object-contain bg-white border border-slate-200 p-1 shrink-0"
+                />
+                <div className="min-w-0 flex-1 space-y-1">
+                  <input type="file" accept="image/png,image/jpeg,image/webp" onChange={handleLogoUpload} className="w-full text-xs" />
+                  {settings.logo_data_url && settings.logo_data_url !== DEFAULT_LIBRARY_LOGO_URL && (
+                    <button
+                      type="button"
+                      onClick={() => setSettings((s) => ({ ...s, logo_data_url: '' }))}
+                      className="text-[11px] font-medium text-emerald-700 hover:underline"
+                    >
+                      Gunakan logo resmi default
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
             <div className="md:col-span-2">
               <label className="block font-medium text-slate-700 mb-1">Alamat Lengkap</label>

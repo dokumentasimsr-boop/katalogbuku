@@ -22,6 +22,7 @@ import {
   Tag,
 } from 'lucide-react';
 import type { AuthUser } from '../../shared/types.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { ROLE_LABELS, ROLE_PERMISSIONS } from '../../shared/types.ts';
 
 export type NavKey =
@@ -170,18 +171,12 @@ export function Layout({
     <div className="flex flex-col h-full bg-[#0F241D] text-slate-100">
       <div className="flex items-center justify-between gap-3 px-5 py-5 border-b border-white/10">
         <div className="flex items-center gap-3 min-w-0">
-          {logoUrl ? (
-            <img
-              src={logoUrl}
-              alt="Logo Perpustakaan"
-              referrerPolicy="no-referrer"
-              className="w-9 h-9 rounded-lg object-cover bg-white shrink-0"
-            />
-          ) : (
-            <div className="w-9 h-9 rounded-lg bg-emerald-600 flex items-center justify-center text-white font-bold text-sm shrink-0">
-              SB
-            </div>
-          )}
+          <img
+            src={logoUrl || DEFAULT_LIBRARY_LOGO_URL}
+            alt="Logo Perpustakaan"
+            referrerPolicy="no-referrer"
+            className="w-10 h-10 rounded-lg object-contain bg-white p-0.5 shrink-0 shadow-sm"
+          />
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight text-white truncate">SIPUS</div>
             <div className="text-xs text-emerald-200/80 truncate">{libraryName}</div>

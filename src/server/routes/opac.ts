@@ -1,5 +1,6 @@
 import express from 'express';
 import type { DatabaseSync } from 'node:sqlite';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { writeAuditLog } from '../audit.ts';
 import { type AuthenticatedRequest, cleanStr, getClientIp } from '../security.ts';
 import { executeBorrowTransaction } from './circulation.ts';
@@ -190,7 +191,7 @@ export function createOpacRouter(db: DatabaseSync) {
         visi: settings.visi,
         misi: settings.misi,
         tujuan: settings.tujuan,
-        logo_data_url: settings.logo_data_url,
+        logo_data_url: settings.logo_data_url || DEFAULT_LIBRARY_LOGO_URL,
         tata_tertib: settings.tata_tertib,
       },
       categories,

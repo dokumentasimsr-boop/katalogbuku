@@ -262,6 +262,65 @@ function detectImageFormat(dataUrl: string): 'PNG' | 'JPEG' | 'WEBP' {
   return 'PNG';
 }
 
+export async function resolveLogoDataUrlForPdf(logoUrl: string, maxPx = 256): Promise<string> {
+  const raw = String(logoUrl || '').trim();
+  if (!raw) return '';
+  if (raw.startsWith('data:image/')) return raw;
+
+  // Browser path: load & downscale onto a crisp square canvas so PDF stays small and sharp
+  if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof Image !== 'undefined') {
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const img = new Image();
+        img.crossOrigin = 'anonymous';
+        img.onload = () => {
+          try {
+            const w = img.naturalWidth || maxPx;
+            const h = img.naturalHeight || maxPx;
+            const scale = Math.min(1, maxPx / Math.max(w, h));
+            const outW = Math.max(1, Math.round(w * scale));
+            const outH = Math.max(1, Math.round(h * scale));
+            const canvas = document.createElement('canvas');
+            canvas.width = outW;
+            canvas.height = outH;
+            const ctx = canvas.getContext('2d');
+            if (!ctx) return reject(new Error('Canvas context unavailable'));
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, outW, outH);
+            ctx.drawImage(img, 0, 0, outW, outH);
+            resolve(canvas.toDataURL('image/png'));
+          } catch (err) {
+            reject(err);
+          }
+        };
+        img.onerror = () => reject(new Error('Failed to load logo image'));
+        img.src = raw;
+      });
+      return dataUrl;
+    } catch {
+      // Fall through to fetch fallback
+    }
+  }
+
+  // Fallback via fetch (e.g. same-origin asset when canvas fails)
+  if (typeof fetch !== 'undefined' && (raw.startsWith('http://') || raw.startsWith('https://') || (typeof window !== 'undefined' && raw.startsWith('/')))) {
+    try {
+      const res = await fetch(raw);
+      if (!res.ok) return '';
+      const blob = await res.blob();
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+      const mime = blob.type && blob.type.startsWith('image/') ? blob.type : 'image/png';
+      return `data:${mime};base64,${btoa(binary)}`;
+    } catch {
+      return '';
+    }
+  }
+
+  return '';
+}
+
 function drawTruncatedLines(
   doc: jsPDF,
   text: string,
@@ -566,7 +625,16 @@ export async function buildInventoryLabelsPdfDoc(
     );
   }
 
-  if (options.paperMode === 'single') {
+  const resolvedLogoDataUrl =
+    options.showLogo && options.logoDataUrl
+      ? await resolveLogoDataUrlForPdf(options.logoDataUrl)
+      : '';
+  const effectiveOptions: InventoryLabelOptions = {
+    ...options,
+    logoDataUrl: resolvedLogoDataUrl,
+  };
+
+  if (effectiveOptions.paperMode === 'single') {
     const doc = new jsPDF({
       orientation: 'landscape',
       unit: 'mm',
@@ -582,14 +650,14 @@ export async function buildInventoryLabelsPdfDoc(
       if (idx > 0) {
         doc.addPage([INVENTORY_LABEL_WIDTH_MM, INVENTORY_LABEL_HEIGHT_MM], 'landscape');
       }
-      drawSingleInventorySticker(doc, asset, 0, 0, options, qrMap.get(formatQrPayload(asset)));
+      drawSingleInventorySticker(doc, asset, 0, 0, effectiveOptions, qrMap.get(formatQrPayload(asset)));
     });
     return doc;
   }
 
-  const grid = getInventoryLabelGrid(options.a4Orientation);
+  const grid = getInventoryLabelGrid(effectiveOptions.a4Orientation);
   const doc = new jsPDF({
-    orientation: options.a4Orientation,
+    orientation: effectiveOptions.a4Orientation,
     unit: 'mm',
     format: 'a4',
   });
@@ -603,14 +671,14 @@ export async function buildInventoryLabelsPdfDoc(
 
   expanded.forEach((asset, idx) => {
     if (idx > 0 && idx % grid.perPage === 0) {
-      doc.addPage('a4', options.a4Orientation);
+      doc.addPage('a4', effectiveOptions.a4Orientation);
     }
     const pos = idx % grid.perPage;
     const col = pos % grid.cols;
     const row = Math.floor(pos / grid.cols);
     const x = grid.marginX + col * (INVENTORY_LABEL_WIDTH_MM + grid.gapX);
     const y = grid.marginY + row * (INVENTORY_LABEL_HEIGHT_MM + grid.gapY);
-    drawSingleInventorySticker(doc, asset, x, y, options, qrMap.get(formatQrPayload(asset)));
+    drawSingleInventorySticker(doc, asset, x, y, effectiveOptions, qrMap.get(formatQrPayload(asset)));
   });
 
   return doc;

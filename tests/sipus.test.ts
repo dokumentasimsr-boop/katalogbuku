@@ -7455,6 +7455,19 @@ test('37. Sarpras Label Inventaris 7 × 3,5 cm: Geometry, Code Generator, Code-3
   assert.equal(a4PortraitDoc.getNumberOfPages(), 2);
   assert.ok(Math.abs(a4PortraitDoc.internal.pageSize.getWidth() - 210) < 0.5);
   assert.ok(Math.abs(a4PortraitDoc.internal.pageSize.getHeight() - 297) < 0.5);
+
+  // Official emblem logo file exists and embeds cleanly into single sticker PDF
+  const emblemPath = path.join(process.cwd(), 'public/assets/aistudio/Islamic_School_Library_Emblem_2a8a8fb3.png');
+  assert.equal(fs.existsSync(emblemPath), true);
+  const emblemDataUrl = `data:image/png;base64,${fs.readFileSync(emblemPath).toString('base64')}`;
+  const withLogoDoc = await buildInventoryLabelsPdfDoc([mkAsset(1)], {
+    ...baseOpts,
+    paperMode: 'single',
+    showLogo: true,
+    logoDataUrl: emblemDataUrl,
+  });
+  assert.equal(withLogoDoc.getNumberOfPages(), 1);
+  assert.ok(withLogoDoc.output('arraybuffer').byteLength > 10_000);
 });
 
 

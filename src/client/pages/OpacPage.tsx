@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import { sortSchoolClasses, type AuthUser, type LoanRecord } from '../../shared/types.ts';
+import { DEFAULT_LIBRARY_LOGO_URL } from '../../shared/branding.ts';
 import { StatusText } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/ToastContext.tsx';
 
@@ -872,16 +873,23 @@ export function OpacPage({
       {/* Hero & Search Banner */}
       <section className="rounded-xl bg-white border border-slate-200 p-6 sm:p-8">
         <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
-          <div className="max-w-2xl">
-            <p className="text-xs font-medium text-emerald-700 tracking-wide">
-              Katalog Publik Terbuka (OPAC) · {profile?.nama_sekolah || 'SMP IT Al Bashiroh Turen'}
-            </p>
-            <h2 className="mt-2 text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight text-balance">
-              {profile?.nama_perpustakaan || 'Perpustakaan SMP IT Al Bashiroh Turen'}
-            </h2>
-            <p className="mt-2 text-sm sm:text-base text-slate-600 leading-relaxed">
-              Telusuri ketersediaan buku, lokasi rak, nomor klasifikasi DDC, dan informasi layanan perpustakaan secara cepat.
-            </p>
+          <div className="max-w-2xl flex items-start gap-4">
+            <img
+              src={profile?.logo_data_url || DEFAULT_LIBRARY_LOGO_URL}
+              alt="Logo Perpustakaan SMP IT Al Bashiroh Turen"
+              className="hidden sm:block w-20 h-20 rounded-xl object-contain bg-white border border-slate-100 p-1 shrink-0 shadow-sm"
+            />
+            <div>
+              <p className="text-xs font-medium text-emerald-700 tracking-wide">
+                Katalog Publik Terbuka (OPAC) · {profile?.nama_sekolah || 'SMP IT Al Bashiroh Turen'}
+              </p>
+              <h2 className="mt-2 text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight text-balance">
+                {profile?.nama_perpustakaan || 'Perpustakaan SMP IT Al Bashiroh Turen'}
+              </h2>
+              <p className="mt-2 text-sm sm:text-base text-slate-600 leading-relaxed">
+                Telusuri ketersediaan buku, lokasi rak, nomor klasifikasi DDC, dan informasi layanan perpustakaan secara cepat.
+              </p>
+            </div>
           </div>
           {stats && (
             <div className="flex flex-wrap items-center gap-6 pt-2 lg:pt-0 text-sm">
@@ -2380,9 +2388,14 @@ export function OpacPage({
               e.preventDefault();
               switchTab('katalog');
             }}
-            className="text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+            className="flex items-center gap-2.5 text-base sm:text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            SIPUS Al Bashiroh
+            <img
+              src={profile?.logo_data_url || DEFAULT_LIBRARY_LOGO_URL}
+              alt="Logo Perpustakaan"
+              className="w-9 h-9 rounded-lg object-contain bg-white border border-slate-200 p-0.5 shrink-0"
+            />
+            <span>SIPUS Al Bashiroh</span>
           </a>
 
           <nav className="hidden md:flex items-center gap-5 text-sm font-medium text-slate-600">
@@ -2459,7 +2472,14 @@ export function OpacPage({
 
       <footer className="border-t border-slate-200 bg-white py-5 px-4 sm:px-8 text-xs text-slate-500">
         <div className="max-w-[1320px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-2">
-          <span>{profile?.nama_perpustakaan || 'Perpustakaan SMP IT Al Bashiroh Turen'}</span>
+          <span className="inline-flex items-center gap-2">
+            <img
+              src={profile?.logo_data_url || DEFAULT_LIBRARY_LOGO_URL}
+              alt="Logo"
+              className="w-5 h-5 object-contain"
+            />
+            <span>{profile?.nama_perpustakaan || 'Perpustakaan SMP IT Al Bashiroh Turen'}</span>
+          </span>
           <span>Layanan OPAC Publik · Privasi Data Pemustaka Terlindungi</span>
         </div>
       </footer>
