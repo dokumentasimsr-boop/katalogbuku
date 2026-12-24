@@ -231,6 +231,44 @@ export function createMasterRouter(db: DatabaseSync, customBackupDir?: string) {
     }
   );
 
+  router.delete(
+    '/master/classes/:id',
+    requireAuth,
+    requireRoles('SUPER_ADMIN', 'KEPALA_PERPUSTAKAAN', 'PETUGAS'),
+    (req: AuthenticatedRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        return res.status(400).json({ error: 'ID kelas tidak valid.' });
+      }
+      const existing = db.prepare('SELECT id, name FROM classes WHERE id = ?').get(id) as
+        | { id: number; name: string }
+        | undefined;
+      if (!existing) {
+        return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
+      }
+      const memberCount = (
+        db.prepare('SELECT COUNT(*) as cnt FROM members WHERE class_id = ?').get(id) as { cnt: number }
+      ).cnt;
+      if (memberCount > 0) {
+        return res.status(409).json({
+          error: `Kelas "${existing.name}" masih digunakan oleh ${memberCount} anggota. Pindahkan anggota ke kelas lain terlebih dahulu sebelum menghapus.`,
+        });
+      }
+      db.prepare('DELETE FROM classes WHERE id = ?').run(id);
+      writeAuditLog(db, {
+        userId: req.user!.id,
+        username: req.user!.username,
+        userRole: req.user!.role,
+        action: 'CLASS_DELETED',
+        entityType: 'CLASS',
+        entityId: id,
+        detail: { name: existing.name },
+        ipAddress: getClientIp(req),
+      });
+      res.json({ ok: true, deletedId: id, name: existing.name });
+    }
+  );
+
   // Categories
   router.post(
     '/master/categories',

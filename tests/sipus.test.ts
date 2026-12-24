@@ -7624,6 +7624,212 @@ test('38. Fast Non-Blocking Save: Slow Apps Script Responds Quickly While Backgr
   );
 });
 
+test('39. Delete Master Class: removes unused class, logs audit, rejects invalid/missing/in-use class, and syncs deletion to Google Sheets without resurrection', async (t) => {
+  const ctx = await startTestServer();
+  const gasUrl = 'https://script.google.com/macros/s/sipus-del-class-test/exec';
+  const origFetch = globalThis.fetch;
+  const sheetData: Record<string, string[][]> = {};
+  const hashMatrix = (rows: unknown[][] | undefined) => {
+    const trimmed = (rows || []).slice();
+    while (trimmed.length > 0 && trimmed[trimmed.length - 1].every((c) => String(c ?? '') === '')) trimmed.pop();
+    return crypto.createHash('sha256').update(JSON.stringify(trimmed), 'utf8').digest('hex');
+  };
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (!urlStr.startsWith('https://script.google.com/')) return origFetch(input, init);
+    const payload = init?.body ? JSON.parse(String(init.body)) : {};
+    if (payload.action === 'ping') {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_del_class_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_del_class_001/edit',
+          title: 'SIPUS Del Class',
+          autoSyncOnChange: true,
+          triggersInstalled: true,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'pull') {
+      const tabs: string[] = Array.isArray(payload.tabs) ? payload.tabs : Object.keys(sheetData);
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          schemaVersion: '2026.12-GAS5',
+          spreadsheetId: 'sheet_del_class_001',
+          spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_del_class_001/edit',
+          title: 'SIPUS Del Class',
+          valueRanges: tabs.map((tab) => ({
+            range: `${tab}!A:ZZ`,
+            values: sheetData[tab] || [],
+            rawHash: hashMatrix(sheetData[tab]),
+          })),
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    if (payload.action === 'smart_push') {
+      const newRawHashes: Record<string, string> = {};
+      for (const [tab, patch] of Object.entries<any>(payload.patches || {})) {
+        const next = (sheetData[tab] || []).map((r) => r.slice());
+        for (const chunk of patch.ranges || []) {
+          for (let i = 0; i < chunk.rows.length; i++) {
+            next[chunk.startRow - 1 + i] = chunk.rows[i].map((c: unknown) => (c == null ? '' : String(c)));
+          }
+        }
+        sheetData[tab] = next;
+        newRawHashes[tab] = hashMatrix(next);
+      }
+      for (const [tab, rows] of Object.entries<any>(payload.data || {})) {
+        sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+        newRawHashes[tab] = hashMatrix(sheetData[tab]);
+      }
+      return new Response(
+        JSON.stringify({ ok: true, mode: 'pushed', schemaVersion: '2026.12-GAS5', newRawHashes, syncedAt: new Date().toISOString() }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    const newRawHashes: Record<string, string> = {};
+    for (const [tab, rows] of Object.entries<any>(payload.data || {})) {
+      sheetData[tab] = rows.map((r: unknown[]) => r.map((c) => (c == null ? '' : String(c))));
+      newRawHashes[tab] = hashMatrix(sheetData[tab]);
+    }
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        schemaVersion: '2026.12-GAS5',
+        spreadsheetId: 'sheet_del_class_001',
+        spreadsheetUrl: 'https://docs.google.com/spreadsheets/d/sheet_del_class_001/edit',
+        title: 'SIPUS Del Class',
+        newRawHashes,
+        syncedAt: new Date().toISOString(),
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  }) as typeof fetch;
+
+  t.after(async () => {
+    globalThis.fetch = origFetch;
+    await ctx.close();
+  });
+
+  const setup = await ctx.req('/auth/setup', {
+    method: 'POST',
+    body: { username: 'admindel', full_name: 'Admin Del', password: 'PasswordKuat123' },
+  });
+  const token = setup.data.token as string;
+
+  // Create an unused class (X-A) and an in-use class (X-B)
+  const createUnused = await ctx.req('/master/classes', {
+    method: 'POST',
+    token,
+    body: { name: 'X-A', level: 'Kelas X' },
+  });
+  assert.equal(createUnused.status, 201);
+  const unusedId = createUnused.data.id as number;
+
+  const createInUse = await ctx.req('/master/classes', {
+    method: 'POST',
+    token,
+    body: { name: 'X-B', level: 'Kelas X' },
+  });
+  assert.equal(createInUse.status, 201);
+  const inUseId = createInUse.data.id as number;
+
+  const masterBefore = await ctx.req('/master/all', { token });
+  const siswaType = masterBefore.data.member_types.find((mt: any) => mt.code === 'SISWA');
+  assert.ok(masterBefore.data.classes.some((c: any) => c.id === unusedId && c.name === 'X-A'));
+
+  const addMember = await ctx.req('/members', {
+    method: 'POST',
+    token,
+    body: {
+      member_number: 'ANG-CL-001',
+      full_name: 'Siswa Kelas XB',
+      gender: 'P',
+      member_type_id: siswaType.id,
+      class_id: inUseId,
+      status: 'AKTIF',
+    },
+  });
+  assert.equal(addMember.status, 201);
+
+  // Connect Sheets & perform initial sync so X-A exists in sheetData.Master_Kelas_Rak_Kategori
+  await ctx.req('/sheets/connect-apps-script', { method: 'POST', token, body: { url: gasUrl, mode: 'push' } });
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token });
+  assert.ok(
+    sheetData.Master_Kelas_Rak_Kategori.some((r) => r[0] === 'KELAS' && r[1] === 'X-A'),
+    'Class X-A must initially be pushed to Master_Kelas_Rak_Kategori'
+  );
+
+  // Invalid ID -> 400
+  const invalidRes = await ctx.req('/master/classes/abc', { method: 'DELETE', token });
+  assert.equal(invalidRes.status, 400);
+
+  // Missing ID -> 404
+  const missingRes = await ctx.req('/master/classes/999999', { method: 'DELETE', token });
+  assert.equal(missingRes.status, 404);
+
+  // In-use class -> 409
+  const inUseRes = await ctx.req(`/master/classes/${inUseId}`, { method: 'DELETE', token });
+  assert.equal(inUseRes.status, 409);
+  assert.match(String(inUseRes.data.error || ''), /masih digunakan oleh 1 anggota/i);
+
+  // Also test race condition: block smart_push/push while DELETE runs so stale X-A stays in Sheet,
+  // then verify sync-auto does NOT resurrect X-A and pushes the deletion back to Sheet
+  let blockPushes = true;
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.startsWith(gasUrl) && init?.body && blockPushes) {
+      const p = JSON.parse(String(init.body));
+      if (p.action === 'smart_push' || p.action === 'push') {
+        return new Response(JSON.stringify({ ok: false, error: 'transient outage' }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+    }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+
+  // Delete unused class -> 200
+  const delRes = await ctx.req(`/master/classes/${unusedId}`, { method: 'DELETE', token });
+  assert.equal(delRes.status, 200);
+  assert.equal(delRes.data.ok, true);
+  assert.equal(delRes.data.deletedId, unusedId);
+  assert.equal(delRes.data.name, 'X-A');
+
+  // Removed from /master/all
+  const masterAfter = await ctx.req('/master/all', { token });
+  assert.ok(!masterAfter.data.classes.some((c: any) => c.id === unusedId));
+  assert.ok(masterAfter.data.classes.some((c: any) => c.id === inUseId));
+
+  // Audit log recorded
+  const auditRes = await ctx.req('/audit-logs?action=CLASS_DELETED', { token });
+  assert.ok(auditRes.data.logs.some((l: any) => l.action === 'CLASS_DELETED' && String(l.entity_id) === String(unusedId)));
+
+  // Wait for failed initial auto-push attempt; X-A is still in sheetData!
+  await new Promise((r) => setTimeout(r, 350));
+  assert.ok(
+    sheetData.Master_Kelas_Rak_Kategori.some((r) => r[0] === 'KELAS' && r[1] === 'X-A'),
+    'Precondition: stale X-A still in Sheet after transient push failure'
+  );
+
+  // Restore push availability; sync-auto pulls stale X-A first, must NOT resurrect it, and must push deletion back
+  blockPushes = false;
+  await ctx.req('/sheets/sync-auto', { method: 'POST', token });
+  const finalMaster = await ctx.req('/master/all', { token });
+  assert.ok(!finalMaster.data.classes.some((c: any) => c.name === 'X-A'), 'Locally deleted class X-A must NOT resurrect on pull');
+  assert.ok(
+    !sheetData.Master_Kelas_Rak_Kategori.some((r) => r[0] === 'KELAS' && r[1] === 'X-A'),
+    'Deleted class X-A must be removed from Master_Kelas_Rak_Kategori after sync-auto pushes back'
+  );
+});
+
 
 
 

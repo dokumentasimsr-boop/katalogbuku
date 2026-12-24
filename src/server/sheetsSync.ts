@@ -3736,6 +3736,7 @@ async function pullTargetUnlocked(
   let needPushBackFromRekap = false;
   let needPushBackFromStockOpname = false;
   let needPushBackFromAcademicYears = false;
+  let needPushBackFromMaster = false;
   let sheetAcademicYearRowsCount = 0;
   let sheetAcademicYearActiveFlags = 0;
 
@@ -3756,6 +3757,10 @@ async function pullTargetUnlocked(
         if (flagPre === '1' || flagPre === 'AKTIF' || flagPre === 'TRUE' || flagPre === 'YA') {
           sheetAcademicYearActiveFlags++;
         }
+      }
+      if (locallyDeleted.Master_Kelas_Rak_Kategori.has(masterKey)) {
+        needPushBackFromMaster = true;
+        continue;
       }
       if (locallyEdited.Master_Kelas_Rak_Kategori.has(masterKey)) continue;
       if (kind === 'TAHUN_PELAJARAN') {
@@ -5871,6 +5876,7 @@ async function pullTargetUnlocked(
       needPushBackFromRekap ||
       needPushBackFromStockOpname ||
       needPushBackFromAcademicYears ||
+      needPushBackFromMaster ||
       eksemplarNeedsPush
     ) {
       await pushTargetUnlocked(db, target, {

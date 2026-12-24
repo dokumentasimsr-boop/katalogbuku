@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Plus, X } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import type {
   AcademicYear,
@@ -11,12 +11,14 @@ import type {
   SchoolClass,
 } from '../../shared/types.ts';
 import { ROLE_PERMISSIONS, sortSchoolClasses } from '../../shared/types.ts';
+import { ConfirmModal } from '../components/ConfirmModal.tsx';
 import { StatusText } from '../components/StatusBadge.tsx';
 import { useToast } from '../components/ToastContext.tsx';
 
 export function MasterDataPage({ user }: { user: AuthUser }) {
   const { showToast } = useToast();
   const canEditPolicy = ROLE_PERMISSIONS.canManagePolicy(user.role);
+  const canManageClasses = ROLE_PERMISSIONS.canOperateCatalogAndCirculation(user.role);
 
   const [years, setYears] = useState<AcademicYear[]>([]);
   const [classes, setClasses] = useState<SchoolClass[]>([]);
@@ -26,6 +28,8 @@ export function MasterDataPage({ user }: { user: AuthUser }) {
   const [memberTypes, setMemberTypes] = useState<MemberType[]>([]);
 
   const [newClass, setNewClass] = useState({ name: '', level: 'Kelas VII' });
+  const [deleteClassTarget, setDeleteClassTarget] = useState<SchoolClass | null>(null);
+  const [deletingClass, setDeletingClass] = useState(false);
   const [newCat, setNewCat] = useState({ code: '', name: '', ddc_prefix: '' });
   const [newRack, setNewRack] = useState({ code: '', name: '', location_detail: '' });
   const [newYear, setNewYear] = useState({ name: '', start_date: '', end_date: '' });
@@ -72,6 +76,37 @@ export function MasterDataPage({ user }: { user: AuthUser }) {
       loadMaster();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Gagal menambah kelas.', 'error');
+    }
+  };
+
+  const confirmDeleteClass = async () => {
+    if (!deleteClassTarget) return;
+    setDeletingClass(true);
+    try {
+      const res = await apiRequest<{
+        ok: boolean;
+        deletedId: number;
+        name: string;
+        sheetsSync?: { connected: boolean; synced: boolean; queued: boolean; background?: boolean };
+      }>(`/master/classes/${deleteClassTarget.id}`, { method: 'DELETE' });
+      if (res.sheetsSync?.connected) {
+        window.dispatchEvent(new CustomEvent('sipus:sheets-status-changed'));
+      }
+      window.dispatchEvent(new CustomEvent('sipus:data-updated', { detail: { source: 'master-class-delete' } }));
+      if (res.sheetsSync?.synced) {
+        showToast(`Kelas "${deleteClassTarget.name}" dihapus dan disinkronkan ke Spreadsheet.`);
+      } else if (res.sheetsSync?.background) {
+        showToast(`Kelas "${deleteClassTarget.name}" dihapus. Spreadsheet diperbarui otomatis di latar belakang.`);
+      } else {
+        showToast(`Kelas "${deleteClassTarget.name}" dihapus.`);
+      }
+      setDeleteClassTarget(null);
+      loadMaster();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Gagal menghapus kelas.', 'error');
+      setDeleteClassTarget(null);
+    } finally {
+      setDeletingClass(false);
     }
   };
 
@@ -455,10 +490,27 @@ export function MasterDataPage({ user }: { user: AuthUser }) {
           </form>
           <div className="flex flex-wrap gap-2 text-xs">
             {classes.map((c) => (
-              <span key={c.id} className="px-2.5 py-1 bg-slate-100 text-slate-800 rounded-md font-medium">
-                {c.name}
+              <span
+                key={c.id}
+                className="inline-flex items-center gap-1.5 pl-2.5 pr-1.5 py-1 bg-slate-100 text-slate-800 rounded-md font-medium"
+              >
+                <span>{c.name}</span>
+                {canManageClasses && (
+                  <button
+                    type="button"
+                    onClick={() => setDeleteClassTarget(c)}
+                    aria-label={`Hapus kelas ${c.name}`}
+                    title={`Hapus kelas ${c.name}`}
+                    className="p-0.5 rounded text-slate-400 hover:text-red-600 hover:bg-red-50 transition-colors cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" aria-hidden="true" />
+                  </button>
+                )}
               </span>
             ))}
+            {classes.length === 0 && (
+              <p className="text-slate-500">Belum ada kelas/rombel terdaftar.</p>
+            )}
           </div>
         </div>
 
@@ -530,6 +582,24 @@ export function MasterDataPage({ user }: { user: AuthUser }) {
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={Boolean(deleteClassTarget)}
+        title="Hapus Kelas / Rombel"
+        description={
+          deleteClassTarget
+            ? `Yakin ingin menghapus kelas "${deleteClassTarget.name}" dari daftar? Riwayat kunjungan lama tetap tersimpan.`
+            : ''
+        }
+        confirmLabel="Hapus Kelas"
+        cancelLabel="Batal"
+        destructive
+        loading={deletingClass}
+        onConfirm={confirmDeleteClass}
+        onCancel={() => {
+          if (!deletingClass) setDeleteClassTarget(null);
+        }}
+      />
     </div>
   );
 }
